@@ -3,6 +3,7 @@
 
 #ifndef EFA_ALLTOALL_COMMON_H
 #define EFA_ALLTOALL_COMMON_H
+
 #include <stdint.h>
 
 /*
@@ -54,7 +55,6 @@ static_assert(A2A_IMM_STEP_SHIFT + A2A_IMM_STEP_BITS == 32,
 	      "the fields must fill imm_data exactly");
 
 /* Low-`bits` mask. Valid for 1..31; the widest field here is 20. */
-
 #define A2A_MASK(bits) ((uint32_t)((UINT32_C(1) << (bits)) - 1))
 
 /*
@@ -213,5 +213,4 @@ struct peer_info {
 static_assert(sizeof(struct peer_info) == 48 + 4 * A2A_MAX_RANKS,
 	      "peer_info must have no padding: it is sent as raw bytes");
 
-#endif 
-
+#endif

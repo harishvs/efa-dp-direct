@@ -10,23 +10,19 @@
 static int pass;
 static int fail;
 
-#define CHECK(cond, msg)                           \
-    do                                             \
-    {                                              \
-        if (cond)                                  \
-        {                                          \
-            pass++;                                \
-        }                                          \
-        else                                       \
-        {                                          \
-            fail++;                                \
-            printf("    failed check: %s\n", msg); \
-        }                                          \
-    } while (0)
+#define CHECK(cond, msg)                                   \
+	do {                                               \
+		if (cond) {                                \
+			pass++;                            \
+		} else {                                   \
+			fail++;                            \
+			printf("    failed check: %s\n", msg); \
+		}                                          \
+	} while (0)
 
-int main()
+int main(void)
 {
-    CHECK(pack_imm(1, 2, 3) == 0x00001023,"pack imm failed");
+	CHECK(pack_imm(1, 2, 3) == 0x00001023, "pack_imm places each field");
 
 	/* Round trip: what goes in comes back out, at ordinary and at maximum values. */
 	const uint32_t max_step = A2A_MASK(A2A_IMM_STEP_BITS);
@@ -133,10 +129,10 @@ int main()
 	      "the members account for every byte, so there is no padding");
 	CHECK(std::is_trivially_copyable<struct peer_info>::value, "peer_info can be sent as raw bytes");
 
-    if (pass + fail == 0) {
-        printf("FATAL: no checks ran\n");
-        return 1;
-    }
-    printf("\n%s: %d checks passed, %d failed\n", fail ? "FAIL" : "PASS", pass, fail);
-    return fail != 0;
+	if (pass + fail == 0) {
+		printf("FATAL: no checks ran\n");
+		return 1;
+	}
+	printf("\n%s: %d checks passed, %d failed\n", fail ? "FAIL" : "PASS", pass, fail);
+	return fail != 0;
 }
