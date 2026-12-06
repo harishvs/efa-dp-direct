@@ -6,6 +6,7 @@
  * talking over the loopback interface. No CUDA toolkit, no EFA device.
  */
 
+#include <cerrno>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -98,8 +99,12 @@ static int run_rank(uint32_t rank, uint32_t nranks, uint16_t port)
 	return bad;
 }
 
-/* Start `nranks` processes and report how many of them did not end up with the full set. */
-static int run_exchange(uint32_t nranks)
+/*
+ * Start `nranks` processes and report how many of them did not end up with the
+ * full set. With `root_last`, rank 0 starts well after the others, so they find
+ * nobody listening at first and have to retry.
+ */
+static int run_exchange(uint32_t nranks, bool root_last)
 {
 	uint16_t port = free_port();
 	pid_t pids[A2A_MAX_RANKS];
@@ -109,7 +114,11 @@ static int run_exchange(uint32_t nranks)
 		return (int)nranks;
 
 	fflush(stdout);
-	for (uint32_t rank = 0; rank < nranks; rank++) {
+	for (uint32_t n = 0; n < nranks; n++) {
+		uint32_t rank = root_last ? nranks - 1 - n : n;
+
+		if (root_last && rank == 0)
+			usleep(300 * 1000);
 		pids[rank] = fork();
 		if (pids[rank] == 0)
 			_exit(run_rank(rank, nranks, port));
@@ -124,9 +133,71 @@ static int run_exchange(uint32_t nranks)
 	return failed;
 }
 
+/*
+ * Two processes both claim to be rank 1 of 3. Rank 0 must refuse the second
+ * one rather than let it overwrite the first. Returns rank 0's result.
+ */
+static int run_duplicate_rank(void)
+{
+	uint16_t port = free_port();
+	struct peer_info mine;
+	struct peer_info all[3];
+	pid_t pids[2];
+	int ret;
+
+	if (port == 0)
+		return 0;
+
+	fflush(stdout);
+	for (int i = 0; i < 2; i++) {
+		pids[i] = fork();
+		if (pids[i] == 0) {
+			alarm(20);
+			fill_record(&mine, 1, 3);
+			a2a_allgather(1, 3, "127.0.0.1", port, &mine, all);
+			_exit(0);
+		}
+	}
+
+	alarm(20);
+	fill_record(&mine, 0, 3);
+	ret = a2a_allgather(0, 3, NULL, port, &mine, all);
+	alarm(0);
+
+	for (int i = 0; i < 2; i++) {
+		if (pids[i] > 0)
+			waitpid(pids[i], NULL, 0);
+	}
+	return ret;
+}
+
 int main(void)
 {
-	CHECK(run_exchange(4) == 0, "4 ranks each end up with all 4 records");
+	struct peer_info mine;
+	struct peer_info all[2];
+
+	CHECK(run_exchange(4, false) == 0, "4 ranks each end up with all 4 records");
+	CHECK(run_exchange(2, false) == 0, "2 ranks each end up with both records");
+	CHECK(run_exchange(4, true) == 0, "ranks that start before rank 0 retry until it is up");
+
+	/* One rank has nobody to talk to, and must simply get its own record back. */
+	CHECK(run_exchange(1, false) == 0, "a single rank completes on its own");
+
+	CHECK(run_duplicate_rank() == -EPROTO, "rank 0 refuses a second record from the same rank");
+
+	/* Bad arguments are rejected before any socket is opened. */
+	fill_record(&mine, 0, 2);
+	CHECK(a2a_allgather(0, 0, NULL, 1, &mine, all) == -EINVAL, "zero ranks is invalid");
+	CHECK(a2a_allgather(0, A2A_MAX_RANKS + 1, NULL, 1, &mine, all) == -EINVAL,
+	      "more ranks than the layout allows is invalid");
+	CHECK(a2a_allgather(2, 2, "127.0.0.1", 1, &mine, all) == -EINVAL,
+	      "a rank outside the range is invalid");
+	CHECK(a2a_allgather(1, 2, "127.0.0.1", 1, &mine, all) == -EINVAL,
+	      "a record that names a different rank is invalid");
+	CHECK(a2a_allgather(0, 2, NULL, 1, NULL, all) == -EINVAL, "a missing record is invalid");
+	fill_record(&mine, 1, 2);
+	CHECK(a2a_allgather(1, 2, NULL, 1, &mine, all) == -EINVAL,
+	      "a non-root rank needs the address of rank 0");
 
 	if (pass + fail == 0) {
 		printf("FATAL: no checks ran\n");
