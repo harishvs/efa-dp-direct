@@ -65,6 +65,52 @@ int main()
 	CHECK(imm_step(pack_imm(wrap + 5, 7, A2A_KIND_DISPATCH_DATA)) == 5, "step wraps modulo 2^20");
 	CHECK(imm_src_rank(pack_imm(wrap + 5, 7, A2A_KIND_DISPATCH_DATA)) == 7,
 	      "a wrapped step leaves src_rank intact");
+	/*
+	 * Memory layout. Every rank carves its receive memory up the same way, so
+	 * a sender can compute a remote address from (direction, its own rank)
+	 * alone.
+	 */
+	CHECK(A2A_MAX_RANKS == 256, "max ranks matches the 8-bit src_rank field");
+	CHECK(A2A_SLOT_BYTES == (uint64_t)A2A_MAX_TOKENS_PER_PAIR * A2A_TOKEN_BYTES,
+	      "a slot holds the worst-case token count for one pair");
+	CHECK(sizeof(a2a_recv_slot_offset(A2A_DIR_DISPATCH, 0, 4)) == 8, "offsets are 64-bit");
+
+	const uint32_t nranks = 4;
+
+	CHECK(a2a_recv_slot_offset(A2A_DIR_DISPATCH, 0, nranks) == 0, "first dispatch slot is at 0");
+	CHECK(a2a_recv_slot_offset(A2A_DIR_DISPATCH, 3, nranks) == 3 * A2A_SLOT_BYTES,
+	      "dispatch slots are one slot apart");
+	CHECK(a2a_recv_slot_offset(A2A_DIR_COMBINE, 0, nranks) == nranks * A2A_SLOT_BYTES,
+	      "combine slots start after every dispatch slot");
+	CHECK(a2a_recv_slot_offset(A2A_DIR_COMBINE, 3, nranks) + A2A_SLOT_BYTES ==
+		      a2a_recv_slots_bytes(nranks),
+	      "the last combine slot ends exactly at the end of the region");
+
+	CHECK(a2a_recv_meta_offset(A2A_DIR_DISPATCH, 0, nranks) == 0, "first dispatch count is at 0");
+	CHECK(a2a_recv_meta_offset(A2A_DIR_DISPATCH, 3, nranks) == 3 * A2A_META_BYTES,
+	      "dispatch counts are one count apart");
+	CHECK(a2a_recv_meta_offset(A2A_DIR_COMBINE, 0, nranks) == nranks * A2A_META_BYTES,
+	      "combine counts start after every dispatch count");
+	CHECK(a2a_recv_meta_offset(A2A_DIR_COMBINE, 3, nranks) + A2A_META_BYTES ==
+		      a2a_recv_meta_bytes(nranks),
+	      "the last combine count ends exactly at the end of the region");
+
+	/* Walking every (direction, src) in order must step by exactly one slot: no gap, no overlap. */
+	bool contiguous = true;
+	uint64_t want = 0;
+	for (uint32_t dir = 0; dir < A2A_NUM_DIRS; dir++) {
+		for (uint32_t src = 0; src < nranks; src++) {
+			if (a2a_recv_slot_offset(dir, src, nranks) != want)
+				contiguous = false;
+			want += A2A_SLOT_BYTES;
+		}
+	}
+	CHECK(contiguous && want == a2a_recv_slots_bytes(nranks), "receive slots tile the region");
+
+	CHECK(a2a_send_slot_offset(0) == 0, "first send slot is at 0");
+	CHECK(a2a_send_slot_offset(3) == 3 * A2A_SLOT_BYTES, "send slots are grouped by destination");
+	CHECK(a2a_send_buf_bytes(nranks) == nranks * A2A_SLOT_BYTES, "send buffer holds one slot per rank");
+
     if (pass + fail == 0) {
         printf("FATAL: no checks ran\n");
         return 1;

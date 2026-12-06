@@ -104,5 +104,83 @@ A2A_FN uint32_t imm_kind(uint32_t imm)
 	return (imm >> A2A_IMM_KIND_SHIFT) & A2A_MASK(A2A_IMM_KIND_BITS);
 }
 
+/*
+ * Memory layout.
+ *
+ * Every rank partitions its receive memory identically and in advance: one
+ * fixed-size slot per (direction, sending rank). A sender can then compute the
+ * exact remote address for its bytes from its own rank and the direction, with
+ * no allocator on the remote side and no exchange of messages. The price is
+ * space: each slot is sized for the worst case, and most of it usually goes
+ * unused.
+ *
+ * Dispatch and combine get separate slots. A rank that finishes receiving
+ * early starts sending its combine results at once; if those landed in the
+ * same slot its peer is still reading dispatch tokens from, they would
+ * overwrite them. Nothing in the protocol tells a sender when the receiver is
+ * done reading, so the two directions never share memory.
+ */
+#define A2A_TOKEN_BYTES         1024
+#define A2A_MAX_TOKENS_PER_PAIR 1024
+#define A2A_SLOT_BYTES          ((uint64_t)A2A_MAX_TOKENS_PER_PAIR * A2A_TOKEN_BYTES)
+
+/* A token count, written once per (direction, sending rank) ahead of the data. */
+#define A2A_META_BYTES 4
+
+/* The src_rank field of imm_data is what bounds the number of ranks. */
+#define A2A_MAX_RANKS (1 << A2A_IMM_SRC_BITS)
+
+enum a2a_dir {
+	A2A_DIR_DISPATCH = 0,
+	A2A_DIR_COMBINE = 1,
+	A2A_NUM_DIRS = 2,
+};
+
+/*
+ * Receive slots: all dispatch slots, then all combine slots, each group
+ * indexed by the sending rank.
+ *
+ *   [ dispatch from 0 ] ... [ dispatch from R-1 ][ combine from 0 ] ... [ combine from R-1 ]
+ *
+ * Offsets are from the start of the registered region. Add the region's base
+ * address, which each rank publishes, to get the remote address for a write.
+ */
+A2A_FN uint64_t a2a_recv_slot_offset(uint32_t dir, uint32_t src_rank, uint32_t nranks)
+{
+	return ((uint64_t)dir * nranks + src_rank) * A2A_SLOT_BYTES;
+}
+
+A2A_FN uint64_t a2a_recv_slots_bytes(uint32_t nranks)
+{
+	return (uint64_t)A2A_NUM_DIRS * nranks * A2A_SLOT_BYTES;
+}
+
+/* Token counts, laid out the same way as the slots they describe. */
+A2A_FN uint64_t a2a_recv_meta_offset(uint32_t dir, uint32_t src_rank, uint32_t nranks)
+{
+	return ((uint64_t)dir * nranks + src_rank) * A2A_META_BYTES;
+}
+
+A2A_FN uint64_t a2a_recv_meta_bytes(uint32_t nranks)
+{
+	return (uint64_t)A2A_NUM_DIRS * nranks * A2A_META_BYTES;
+}
+
+/*
+ * Send buffer: one slot per destination rank. Both directions reuse it. That
+ * is safe only once every dispatch send has completed, because until then the
+ * device may still be reading the slot; the sender must see those completions
+ * before it writes combine results into the same memory.
+ */
+A2A_FN uint64_t a2a_send_slot_offset(uint32_t dst_rank)
+{
+	return (uint64_t)dst_rank * A2A_SLOT_BYTES;
+}
+
+A2A_FN uint64_t a2a_send_buf_bytes(uint32_t nranks)
+{
+	return (uint64_t)nranks * A2A_SLOT_BYTES;
+}
+
 #endif 
 
