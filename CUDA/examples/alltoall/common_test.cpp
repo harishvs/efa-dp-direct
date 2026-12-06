@@ -2,7 +2,9 @@
 // Copyright Amazon.com, Inc. or its affiliates. All Rights Reserved.
 
 #include <cstdio>
+#include <cstddef>
 #include <cstdint>
+#include <type_traits>
 #include "common.h"
 
 static int pass;
@@ -110,6 +112,26 @@ int main()
 	CHECK(a2a_send_slot_offset(0) == 0, "first send slot is at 0");
 	CHECK(a2a_send_slot_offset(3) == 3 * A2A_SLOT_BYTES, "send slots are grouped by destination");
 	CHECK(a2a_send_buf_bytes(nranks) == nranks * A2A_SLOT_BYTES, "send buffer holds one slot per rank");
+
+	/*
+	 * peer_info goes over a socket as raw bytes, so its layout is part of the
+	 * protocol: fixed offsets, and no padding for a compiler to place differently.
+	 */
+	CHECK(sizeof(struct peer_info) == 1072, "peer_info is 1072 bytes");
+	CHECK(offsetof(struct peer_info, gid) == 0, "gid at 0");
+	CHECK(offsetof(struct peer_info, recv_slots_addr) == 16, "recv_slots_addr at 16");
+	CHECK(offsetof(struct peer_info, recv_meta_addr) == 24, "recv_meta_addr at 24");
+	CHECK(offsetof(struct peer_info, rank) == 32, "rank at 32");
+	CHECK(offsetof(struct peer_info, qkey) == 36, "qkey at 36");
+	CHECK(offsetof(struct peer_info, recv_slots_rkey) == 40, "recv_slots_rkey at 40");
+	CHECK(offsetof(struct peer_info, recv_meta_rkey) == 44, "recv_meta_rkey at 44");
+	CHECK(offsetof(struct peer_info, qp_num) == 48, "qp_num at 48");
+	CHECK(sizeof(((struct peer_info *)0)->qp_num) == A2A_MAX_RANKS * sizeof(uint32_t),
+	      "one QP number per possible peer");
+	CHECK(sizeof(((struct peer_info *)0)->gid) + 2 * sizeof(uint64_t) + 4 * sizeof(uint32_t) +
+		      sizeof(((struct peer_info *)0)->qp_num) == sizeof(struct peer_info),
+	      "the members account for every byte, so there is no padding");
+	CHECK(std::is_trivially_copyable<struct peer_info>::value, "peer_info can be sent as raw bytes");
 
     if (pass + fail == 0) {
         printf("FATAL: no checks ran\n");

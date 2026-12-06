@@ -182,5 +182,36 @@ A2A_FN uint64_t a2a_send_buf_bytes(uint32_t nranks)
 	return (uint64_t)nranks * A2A_SLOT_BYTES;
 }
 
+/*
+ * What each rank tells every other rank before any data moves. It is exchanged
+ * once at startup over an ordinary socket, as raw bytes.
+ *
+ * Because it is sent as raw bytes, the layout is part of the protocol. The
+ * members are ordered widest first so that no padding is needed, and the size
+ * is asserted so a change that introduces padding fails the build. Values are
+ * in host byte order: every rank must run on the same kind of machine.
+ *
+ * There is no address handle here on purpose. A handle is created locally, by
+ * the sender, from the receiver's gid; its number means nothing to anyone else.
+ */
+struct peer_info {
+	uint8_t gid[16];          /* address of this rank's device */
+	uint64_t recv_slots_addr; /* base of the receive slots, see a2a_recv_slot_offset() */
+	uint64_t recv_meta_addr;  /* base of the token counts, see a2a_recv_meta_offset() */
+	uint32_t rank;            /* who this is */
+	uint32_t qkey;            /* shared by all of this rank's queue pairs */
+	uint32_t recv_slots_rkey;
+	uint32_t recv_meta_rkey;
+	/*
+	 * This rank uses one queue pair per peer. qp_num[i] is the one it uses
+	 * with rank i, so rank i sends to qp_num[i] and nothing else. Entries at
+	 * and beyond the number of ranks are zero.
+	 */
+	uint32_t qp_num[A2A_MAX_RANKS];
+};
+
+static_assert(sizeof(struct peer_info) == 48 + 4 * A2A_MAX_RANKS,
+	      "peer_info must have no padding: it is sent as raw bytes");
+
 #endif 
 
