@@ -15,6 +15,43 @@
 #include "host_setup.h"
 
 #define CQ_DEPTH 1024
+#define SQ_DEPTH 1024
+
+/*
+ * Create a queue pair the way the example does, on its own pair of completion
+ * queues, and confirm it reached the ready-to-send state.
+ */
+static int check_qp(const struct a2a_device *dev, bool cq_in_gpu_memory)
+{
+	struct ibv_qp_init_attr init_attr = {};
+	struct ibv_qp_attr attr = {};
+	struct a2a_cq send_cq, recv_cq;
+	struct a2a_qp qp;
+	int failed = 1;
+
+	if (a2a_cq_create(dev, &send_cq, CQ_DEPTH, cq_in_gpu_memory) != 0)
+		goto out;
+	if (a2a_cq_create(dev, &recv_cq, CQ_DEPTH, cq_in_gpu_memory) != 0)
+		goto out_send_cq;
+	if (a2a_qp_create(dev, &qp, &send_cq, &recv_cq, SQ_DEPTH) != 0)
+		goto out_recv_cq;
+
+	if (ibv_query_qp(qp.qp, &attr, IBV_QP_STATE | IBV_QP_QKEY, &init_attr) == 0) {
+		printf("         queue pair %u, qkey 0x%08x, state %s\n", qp.qp_num, qp.qkey,
+		       attr.qp_state == IBV_QPS_RTS ? "ready to send" : "NOT ready");
+		failed = attr.qp_state != IBV_QPS_RTS || attr.qkey != qp.qkey;
+	}
+
+	a2a_qp_destroy(&qp);
+out_recv_cq:
+	a2a_cq_destroy(&recv_cq);
+out_send_cq:
+	a2a_cq_destroy(&send_cq);
+out:
+	printf("  [%s] queue pair that needs no posted receives and allows inline writes\n",
+	       failed ? "FAIL" : " ok ");
+	return failed;
+}
 
 static int try_cq(const struct a2a_device *dev, bool in_gpu_memory)
 {
@@ -33,7 +70,7 @@ static int try_cq(const struct a2a_device *dev, bool in_gpu_memory)
  * memory. A device that cannot place it there still works with the ring in
  * host memory, so only failing both ways counts as a failed check.
  */
-static int check_cqs(const struct a2a_device *dev)
+static int check_queues(const struct a2a_device *dev)
 {
 	bool can_place = dev->attr.device_caps & EFADV_DEVICE_ATTR_CAPS_CQ_WITH_EXT_MEM_DMABUF;
 	int gpu_failed = 1;
@@ -57,8 +94,14 @@ static int check_cqs(const struct a2a_device *dev)
 	printf("  [%s] completion queue with its ring in host memory\n",
 	       host_failed ? "FAIL" : " ok ");
 
+	if (gpu_failed && host_failed) {
+		a2a_gpu_fini();
+		return 1;
+	}
+
+	host_failed = check_qp(dev, !gpu_failed);
 	a2a_gpu_fini();
-	return gpu_failed && host_failed;
+	return host_failed;
 }
 
 int main(int argc, char **argv)
@@ -73,7 +116,7 @@ int main(int argc, char **argv)
 
 	failed = a2a_device_check_caps(&dev, stdout);
 	if (failed == 0)
-		failed += check_cqs(&dev);
+		failed += check_queues(&dev);
 	a2a_device_close(&dev);
 
 	printf("%s: %d check(s) failed\n", failed ? "FAIL" : "PASS", failed);

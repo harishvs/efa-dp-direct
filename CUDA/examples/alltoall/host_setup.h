@@ -91,4 +91,29 @@ int a2a_cq_create(const struct a2a_device *dev, struct a2a_cq *cq, uint32_t dept
 		  bool in_gpu_memory);
 void a2a_cq_destroy(struct a2a_cq *cq);
 
+/*
+ * A queue pair, ready to send. One is created per peer, with its own pair of
+ * completion queues.
+ */
+struct a2a_qp {
+	struct ibv_qp *qp;
+	uint32_t qp_num;
+	uint32_t qkey; /* chosen here at random; a peer needs it to send to this QP */
+};
+
+/*
+ * Create a queue pair with room for `sq_depth` outstanding sends (a power of
+ * two) and move it to the ready-to-send state.
+ *
+ * The queue pair is created so that an arriving write-with-immediate is
+ * reported without consuming a posted receive. The example relies on that and
+ * never posts one. It is also created with inline data allowed on an RDMA
+ * write, which the example uses to send small counts without a buffer.
+ *
+ * Returns 0 or a negative errno value.
+ */
+int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq *send_cq,
+		  struct a2a_cq *recv_cq, uint32_t sq_depth);
+void a2a_qp_destroy(struct a2a_qp *qp);
+
 #endif

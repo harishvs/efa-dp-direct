@@ -5,10 +5,12 @@
 #include <cstdio>
 #include <cstring>
 
+#include <sys/random.h>
 #include <unistd.h>
 
 #include <cuda.h>
 
+#include "common.h"
 #include "host_setup.h"
 
 /*
@@ -331,4 +333,97 @@ void a2a_cq_destroy(struct a2a_cq *cq)
 		a2a_gpu_buf_free(&cq->mem);
 	memset(cq, 0, sizeof(*cq));
 	cq->mem.dmabuf_fd = -1;
+}
+
+/*
+ * A new queue pair cannot send or receive until it has been walked through
+ * three states. The first step is where its qkey is set.
+ */
+static int qp_make_ready(struct ibv_qp *qp, uint32_t qkey)
+{
+	struct ibv_qp_attr attr = {};
+	int ret;
+
+	attr.qp_state = IBV_QPS_INIT;
+	attr.pkey_index = 0;
+	attr.port_num = 1;
+	attr.qkey = qkey;
+	ret = ibv_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_PKEY_INDEX | IBV_QP_PORT | IBV_QP_QKEY);
+	if (ret != 0)
+		return ret;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_RTR;
+	ret = ibv_modify_qp(qp, &attr, IBV_QP_STATE);
+	if (ret != 0)
+		return ret;
+
+	memset(&attr, 0, sizeof(attr));
+	attr.qp_state = IBV_QPS_RTS;
+	attr.sq_psn = 0;
+	return ibv_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN);
+}
+
+int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq *send_cq,
+		  struct a2a_cq *recv_cq, uint32_t sq_depth)
+{
+	struct ibv_qp_init_attr_ex attr = {};
+	struct efadv_qp_init_attr efa_attr = {};
+	int ret;
+
+	memset(qp, 0, sizeof(*qp));
+
+	/*
+	 * A random qkey means a process left over from an earlier run, which
+	 * still knows the old one, cannot reach this queue pair by accident.
+	 */
+	if (getrandom(&qp->qkey, sizeof(qp->qkey), 0) != sizeof(qp->qkey)) {
+		ret = -errno;
+		fprintf(stderr, "cannot get a random qkey: %s\n", strerror(-ret));
+		return ret;
+	}
+	/* The kernel keeps qkeys with the top bit set for privileged processes. */
+	qp->qkey &= 0x7fffffff;
+
+	attr.qp_type = IBV_QPT_DRIVER;
+	attr.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
+	attr.pd = dev->pd;
+	attr.send_cq = ibv_cq_ex_to_cq(send_cq->cq);
+	attr.recv_cq = ibv_cq_ex_to_cq(recv_cq->cq);
+	attr.send_ops_flags = IBV_QP_EX_WITH_RDMA_WRITE | IBV_QP_EX_WITH_RDMA_WRITE_WITH_IMM;
+	attr.sq_sig_all = 1;
+	attr.cap.max_send_wr = sq_depth;
+	attr.cap.max_send_sge = 1;
+	attr.cap.max_inline_data = A2A_META_BYTES;
+	/* Nothing is ever posted to the receive queue, so it is as small as allowed. */
+	attr.cap.max_recv_wr = 1;
+	attr.cap.max_recv_sge = 1;
+
+	efa_attr.driver_qp_type = EFADV_QP_DRIVER_TYPE_SRD;
+	efa_attr.flags = EFADV_QP_FLAGS_UNSOLICITED_WRITE_RECV | EFADV_QP_FLAGS_INLINE_WRITE;
+
+	qp->qp = efadv_create_qp_ex(dev->ctx, &attr, &efa_attr, sizeof(efa_attr));
+	if (!qp->qp) {
+		ret = -errno;
+		fprintf(stderr, "%s: cannot create a queue pair: %s\n", dev->name, strerror(-ret));
+		return ret;
+	}
+
+	ret = qp_make_ready(qp->qp, qp->qkey);
+	if (ret != 0) {
+		fprintf(stderr, "%s: cannot make the queue pair ready: %s\n", dev->name,
+			strerror(ret));
+		a2a_qp_destroy(qp);
+		return -ret;
+	}
+
+	qp->qp_num = qp->qp->qp_num;
+	return 0;
+}
+
+void a2a_qp_destroy(struct a2a_qp *qp)
+{
+	if (qp->qp)
+		ibv_destroy_qp(qp->qp);
+	memset(qp, 0, sizeof(*qp));
 }

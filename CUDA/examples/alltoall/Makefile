@@ -31,7 +31,7 @@ endif
 
 all: $(TESTS) $(HOST_PROGS)
 
-$(BUILDDIR)/capcheck: capcheck.cpp host_setup.cpp host_setup.h | $(BUILDDIR)
+$(BUILDDIR)/capcheck: capcheck.cpp host_setup.cpp host_setup.h common.h | $(BUILDDIR)
 	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(CUDA_HOME)/include capcheck.cpp host_setup.cpp -o $@ \
 		-libverbs -lefa -lcuda
 
