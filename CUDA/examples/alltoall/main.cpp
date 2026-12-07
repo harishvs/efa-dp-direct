@@ -46,6 +46,79 @@ static void print_setup(const struct a2a_rank *r)
 	}
 }
 
+/* What the host set for the queues of one peer, in the form the GPU reports it. */
+static struct a2a_queue_geometry host_geometry(const struct a2a_peer *peer)
+{
+	struct a2a_queue_geometry g = {};
+
+	g.sq_entries = peer->qp.sq.num_entries;
+	g.sq_entry_bytes = peer->qp.sq.entry_size;
+	g.sq_max_batch = peer->qp.sq.max_batch;
+	g.sq_max_inline_data = A2A_META_BYTES;
+	g.send_cq_entries = peer->send_cq.num_entries;
+	g.send_cq_entry_bytes = peer->send_cq.entry_size;
+	g.recv_cq_entries = peer->recv_cq.num_entries;
+	g.recv_cq_entry_bytes = peer->recv_cq.entry_size;
+	return g;
+}
+
+static bool same_geometry(const struct a2a_queue_geometry *a, const struct a2a_queue_geometry *b)
+{
+	return a->sq_entries == b->sq_entries && a->sq_entry_bytes == b->sq_entry_bytes &&
+	       a->sq_max_batch == b->sq_max_batch &&
+	       a->sq_max_inline_data == b->sq_max_inline_data &&
+	       a->send_cq_entries == b->send_cq_entries &&
+	       a->send_cq_entry_bytes == b->send_cq_entry_bytes &&
+	       a->recv_cq_entries == b->recv_cq_entries &&
+	       a->recv_cq_entry_bytes == b->recv_cq_entry_bytes;
+}
+
+static void print_geometry(uint32_t rank, uint32_t peer, const char *who,
+			   const struct a2a_queue_geometry *g)
+{
+	printf("rank %u -> rank %u, %s: send queue %u x %u B, %u per doorbell, %u B inline; "
+	       "send completions %u x %u B; receive completions %u x %u B\n",
+	       rank, peer, who, g->sq_entries, g->sq_entry_bytes, g->sq_max_batch,
+	       g->sq_max_inline_data, g->send_cq_entries, g->send_cq_entry_bytes,
+	       g->recv_cq_entries, g->recv_cq_entry_bytes);
+}
+
+/*
+ * The first thing the GPU does: read back what the host uploaded. Returns the
+ * number of failed checks.
+ */
+static int check_on_gpu(const struct a2a_rank *r)
+{
+	struct a2a_queue_geometry *seen;
+	int mismatched = 0;
+	int unusable;
+
+	seen = (struct a2a_queue_geometry *)calloc(r->nranks, sizeof(*seen));
+	if (!seen)
+		return 1;
+
+	unusable = a2a_gpu_check_queues(&r->gpu, r->rank, r->nranks, seen) != 0;
+	printf("rank %u: [%s] the GPU can use every queue description\n", r->rank,
+	       unusable ? "FAIL" : " ok ");
+
+	for (uint32_t i = 0; i < r->nranks; i++) {
+		struct a2a_queue_geometry set = host_geometry(&r->peer[i]);
+
+		if (i == r->rank)
+			continue;
+		print_geometry(r->rank, i, "as the GPU reads it", &seen[i]);
+		if (!same_geometry(&set, &seen[i])) {
+			print_geometry(r->rank, i, "as the host set it ", &set);
+			mismatched = 1;
+		}
+	}
+	printf("rank %u: [%s] the GPU reads the queue sizes the host set\n", r->rank,
+	       mismatched ? "FAIL" : " ok ");
+
+	free(seen);
+	return unusable + mismatched;
+}
+
 int main(int argc, char **argv)
 {
 	const char *root_host = "127.0.0.1";
@@ -100,11 +173,9 @@ int main(int argc, char **argv)
 
 	print_setup(&r);
 
-	failed = a2a_gpu_check_queues(&r.gpu, r.rank, r.nranks) != 0;
-	printf("rank %ld: [%s] the GPU can use every queue description\n", rank,
-	       failed ? "FAIL" : " ok ");
+	failed = check_on_gpu(&r);
 
 	a2a_rank_teardown(&r);
 	printf("rank %ld: %s\n", rank, failed ? "FAIL" : "PASS");
-	return failed;
+	return failed != 0;
 }
