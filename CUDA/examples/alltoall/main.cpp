@@ -27,6 +27,12 @@ static void print_setup(const struct a2a_rank *r)
 	       r->info[r->rank].recv_slots_rkey,
 	       (unsigned long long)r->info[r->rank].recv_meta_addr, r->info[r->rank].recv_meta_rkey);
 
+	printf("rank %u: queue descriptions on the GPU: %u x %u B queue pairs at %#llx, "
+	       "%u x %u B completion queues at %#llx (send) and %#llx (receive)\n",
+	       r->rank, r->nranks, r->gpu.qp_bytes, (unsigned long long)r->gpu.qps, r->nranks,
+	       r->gpu.cq_bytes, (unsigned long long)r->gpu.send_cqs,
+	       (unsigned long long)r->gpu.recv_cqs);
+
 	for (uint32_t i = 0; i < r->nranks; i++) {
 		const struct peer_info *info = &r->info[i];
 

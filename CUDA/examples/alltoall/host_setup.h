@@ -188,6 +188,21 @@ struct a2a_peer {
 	uint16_t ah_num; /* the number a work request names the peer by; local to this rank */
 };
 
+/*
+ * The queue descriptions a kernel works from, in GPU memory. Each is an array
+ * with one element per rank, indexed by peer rank; the element for this rank
+ * itself is zero. The element types are the DP Direct device types
+ * (struct efa_cuda_qp and struct efa_cuda_cq), whose sizes the host learns
+ * from the library instead of from a header.
+ */
+struct a2a_gpu_queues {
+	uint64_t qps;      /* device address of nranks queue pair structures */
+	uint64_t send_cqs; /* device address of nranks completion queue structures */
+	uint64_t recv_cqs; /* likewise */
+	uint32_t qp_bytes; /* size of one queue pair structure */
+	uint32_t cq_bytes; /* size of one completion queue structure */
+};
+
 /* Everything one rank sets up on the host before the GPU takes over. */
 struct a2a_rank {
 	uint32_t rank;
@@ -199,12 +214,14 @@ struct a2a_rank {
 	struct a2a_buffers bufs;
 	struct a2a_peer *peer;   /* nranks entries; the entry for this rank itself is unused */
 	struct peer_info *info;  /* nranks entries, one per rank, after the startup exchange */
+	struct a2a_gpu_queues gpu; /* what the kernels are handed */
 };
 
 /*
  * Set up one rank: open the device, create the buffers and one queue pair per
- * peer, swap addresses with every other rank over TCP (see bootstrap.h), and
- * create an address handle for each peer. `device_name` may be NULL.
+ * peer, swap addresses with every other rank over TCP (see bootstrap.h),
+ * create an address handle for each peer, and copy the queue descriptions the
+ * kernels need into GPU memory. `device_name` may be NULL.
  *
  * Returns 0 or a negative errno value. On failure everything is torn down.
  */

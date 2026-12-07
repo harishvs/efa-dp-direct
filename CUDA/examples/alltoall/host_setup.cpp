@@ -651,6 +651,123 @@ static int peer_create_ah(const struct a2a_rank *r, struct a2a_peer *peer,
 	return 0;
 }
 
+/* Describe a completion queue to the DP Direct library, which lays out `out` for a kernel. */
+static int describe_cq(const struct a2a_rank *r, const struct a2a_cq *cq, void *out)
+{
+	struct efa_cuda_cq_attrs attrs = {};
+
+	attrs.buffer = cq->buffer;
+	attrs.num_entries = cq->num_entries;
+	attrs.entry_size = cq->entry_size;
+	return efa_cuda_init_cq(r->dp, out, r->gpu.cq_bytes, &attrs, sizeof(attrs));
+}
+
+/*
+ * Describe a queue pair. The send ring and send doorbell are given by their
+ * GPU addresses, because a kernel writes to them. The receive ring is given
+ * as the device reported it and is never touched.
+ */
+static int describe_qp(const struct a2a_rank *r, const struct a2a_qp *qp, void *out)
+{
+	struct efa_cuda_qp_attrs attrs = {};
+
+	attrs.sq_buffer = qp->sq_buffer_gpu;
+	attrs.sq_doorbell = qp->sq_doorbell_gpu;
+	attrs.sq_num_entries = qp->sq.num_entries;
+	attrs.sq_entry_size = qp->sq.entry_size;
+	attrs.sq_max_batch = qp->sq.max_batch;
+	attrs.sq_max_inline_data = A2A_META_BYTES;
+	attrs.sq_max_rdma_sges = 1;
+	if (qp->sq.caps & EFADV_WQ_CAPS_64_BIT_REQ_ID)
+		attrs.sq_caps |= EFA_CUDA_WQ_CAPS_64_BIT_REQ_ID;
+
+	attrs.rq_buffer = qp->rq.buffer;
+	attrs.rq_doorbell = qp->rq.doorbell;
+	attrs.rq_num_entries = qp->rq.num_entries;
+	attrs.rq_entry_size = qp->rq.entry_size;
+	return efa_cuda_init_qp(r->dp, out, r->gpu.qp_bytes, &attrs, sizeof(attrs));
+}
+
+/* Allocate GPU memory and copy `bytes` from the host into it. */
+static int upload(const void *host, size_t bytes, uint64_t *gpu)
+{
+	CUdeviceptr addr = 0;
+	CUresult res;
+
+	res = cuMemAlloc(&addr, bytes);
+	if (res == CUDA_SUCCESS) {
+		*gpu = addr;
+		res = cuMemcpyHtoD(addr, host, bytes);
+	}
+	if (res != CUDA_SUCCESS) {
+		fprintf(stderr, "cannot copy %zu bytes to the GPU: %s\n", bytes, cu_name(res));
+		return -EIO;
+	}
+	return 0;
+}
+
+static void gpu_queues_free(struct a2a_gpu_queues *gpu)
+{
+	if (gpu->qps)
+		cuMemFree(gpu->qps);
+	if (gpu->send_cqs)
+		cuMemFree(gpu->send_cqs);
+	if (gpu->recv_cqs)
+		cuMemFree(gpu->recv_cqs);
+	memset(gpu, 0, sizeof(*gpu));
+}
+
+/*
+ * The DP Direct library fills in a description of each queue in host memory.
+ * Getting those descriptions to the GPU is left to the caller, so this builds
+ * the three arrays on the host and copies each one over.
+ */
+static int gpu_queues_create(struct a2a_rank *r)
+{
+	uint8_t *qps, *send_cqs, *recv_cqs;
+	int qp_bytes = efa_cuda_get_qp_size(r->dp);
+	int cq_bytes = efa_cuda_get_cq_size(r->dp);
+	int ret = 0;
+
+	if (qp_bytes <= 0 || cq_bytes <= 0)
+		return -ENOTSUP;
+	r->gpu.qp_bytes = qp_bytes;
+	r->gpu.cq_bytes = cq_bytes;
+
+	qps = (uint8_t *)calloc(r->nranks, qp_bytes);
+	send_cqs = (uint8_t *)calloc(r->nranks, cq_bytes);
+	recv_cqs = (uint8_t *)calloc(r->nranks, cq_bytes);
+	if (!qps || !send_cqs || !recv_cqs)
+		ret = -ENOMEM;
+
+	for (uint32_t i = 0; ret == 0 && i < r->nranks; i++) {
+		const struct a2a_peer *peer = &r->peer[i];
+
+		if (i == r->rank)
+			continue;
+		ret = describe_qp(r, &peer->qp, qps + (size_t)i * qp_bytes);
+		if (ret == 0)
+			ret = describe_cq(r, &peer->send_cq, send_cqs + (size_t)i * cq_bytes);
+		if (ret == 0)
+			ret = describe_cq(r, &peer->recv_cq, recv_cqs + (size_t)i * cq_bytes);
+		if (ret != 0)
+			fprintf(stderr, "cannot describe the queues for rank %u to the GPU: %s\n", i,
+				strerror(-ret));
+	}
+
+	if (ret == 0)
+		ret = upload(qps, (size_t)r->nranks * qp_bytes, &r->gpu.qps);
+	if (ret == 0)
+		ret = upload(send_cqs, (size_t)r->nranks * cq_bytes, &r->gpu.send_cqs);
+	if (ret == 0)
+		ret = upload(recv_cqs, (size_t)r->nranks * cq_bytes, &r->gpu.recv_cqs);
+
+	free(recv_cqs);
+	free(send_cqs);
+	free(qps);
+	return ret;
+}
+
 /* This rank's record for the startup exchange: how every other rank reaches it. */
 static void fill_my_info(const struct a2a_rank *r, struct peer_info *mine)
 {
@@ -729,6 +846,8 @@ int a2a_rank_setup(struct a2a_rank *r, uint32_t rank, uint32_t nranks, const cha
 		if (i != rank)
 			ret = peer_create_ah(r, &r->peer[i], &r->info[i]);
 	}
+	if (ret == 0)
+		ret = gpu_queues_create(r);
 	if (ret != 0)
 		goto err;
 	return 0;
@@ -740,6 +859,8 @@ err:
 
 void a2a_rank_teardown(struct a2a_rank *r)
 {
+	if (r->gpu_ready)
+		gpu_queues_free(&r->gpu);
 	for (uint32_t i = 0; r->peer && i < r->nranks; i++)
 		peer_destroy(&r->peer[i]);
 	a2a_buffers_destroy(&r->bufs);
