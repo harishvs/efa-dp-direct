@@ -124,6 +124,22 @@ A2A_FN uint32_t imm_kind(uint32_t imm)
 #define A2A_MAX_TOKENS_PER_PAIR 1024
 #define A2A_SLOT_BYTES          ((uint64_t)A2A_MAX_TOKENS_PER_PAIR * A2A_TOKEN_BYTES)
 
+/*
+ * Tokens travel several to a write. One direction of one pair is then at most
+ * A2A_MAX_DATA_WRITES data writes plus one for the count, and that bounds what
+ * a receiver's completion queue has to hold: a sender's writes complete when
+ * they are delivered, whether or not the receiver has looked yet, so nothing
+ * else limits how many can be waiting there.
+ */
+#define A2A_TOKENS_PER_WRITE 4
+#define A2A_MAX_DATA_WRITES  (A2A_MAX_TOKENS_PER_PAIR / A2A_TOKENS_PER_WRITE)
+
+/* How many data writes carry `tokens` tokens. */
+A2A_FN uint32_t a2a_data_writes(uint32_t tokens)
+{
+	return (tokens + A2A_TOKENS_PER_WRITE - 1) / A2A_TOKENS_PER_WRITE;
+}
+
 /* A token count, written once per (direction, sending rank) ahead of the data. */
 #define A2A_META_BYTES 4
 
@@ -253,7 +269,8 @@ struct a2a_gpu_job {
 	uint64_t recv_slots;  /* this rank's receive slots */
 	uint64_t recv_meta;   /* this rank's receive counts */
 	uint32_t send_buf_lkey;
-	uint64_t poll_limit;  /* a kernel gives up waiting after this many polls */
+	uint64_t poll_limit;  /* the ping gives up waiting after this many polls */
+	uint64_t round_limit; /* the exchange gives up after this many rounds of its loop */
 };
 
 #endif

@@ -182,50 +182,66 @@ static int ping(const struct a2a_rank *r)
 }
 
 /*
- * More writes each way with every peer than any of the queues holds. Returns
- * the number of failed checks.
+ * The dispatch: every rank sends every other rank its tokens. Returns the
+ * number of failed checks.
  */
-static int burst(const struct a2a_rank *r)
+static int dispatch(const struct a2a_rank *r)
 {
-	const uint64_t want_sum = (uint64_t)A2A_BURST_WRITES * (A2A_BURST_WRITES - 1) / 2;
-	struct a2a_burst_result *res;
+	struct a2a_phase_result *res;
 	int failed = 0;
 
-	res = (struct a2a_burst_result *)calloc(r->nranks, sizeof(*res));
+	res = (struct a2a_phase_result *)calloc(r->nranks, sizeof(*res));
 	if (!res)
 		return 1;
-	if (a2a_gpu_burst(&r->job, res) != 0) {
+	if (a2a_gpu_dispatch(&r->job, res) != 0) {
 		free(res);
 		return 1;
 	}
 
 	for (uint32_t i = 0; i < r->nranks; i++) {
-		bool sent, counted, received;
+		const struct a2a_phase_result *p = &res[i];
+		uint32_t out = a2a_token_count(r->rank, i, r->nranks);
+		uint32_t in = a2a_token_count(i, r->rank, r->nranks);
+		bool sent, received;
 
 		if (i == r->rank)
 			continue;
 
-		sent = res[i].sent == A2A_BURST_WRITES && res[i].send_completed == res[i].sent &&
-		       res[i].send_errors == 0;
-		counted = res[i].limit > 0 && res[i].max_outstanding <= res[i].limit;
-		received = res[i].received == A2A_BURST_WRITES && res[i].recv_errors == 0 &&
-			   res[i].recv_step_sum == want_sum;
+		sent = p->writes_wanted == 1 + a2a_data_writes(out) &&
+		       p->writes_posted == p->writes_wanted &&
+		       p->send_completed == p->writes_posted && !p->send_error && !p->place_error;
+		received = p->count_arrived && p->tokens_expected == in &&
+			   p->data_writes_arrived == a2a_data_writes(in) && !p->recv_error;
 
-		printf("rank %u -> rank %u: [%s] %u of %u writes posted, %u completed, %u in "
-		       "error\n",
-		       r->rank, i, sent ? " ok " : "FAIL", res[i].sent, A2A_BURST_WRITES,
-		       res[i].send_completed, res[i].send_errors);
-		printf("rank %u -> rank %u: [%s] at most %u writes were outstanding, limit %u; "
-		       "the limit held a post back %llu times in %llu rounds\n",
-		       r->rank, i, counted ? " ok " : "FAIL", res[i].max_outstanding, res[i].limit,
-		       (unsigned long long)res[i].held_back,
-		       (unsigned long long)res[i].iterations);
-		printf("rank %u <- rank %u: [%s] %u of %u writes arrived, %u in error, steps sum "
-		       "to %llu (want %llu)\n",
-		       r->rank, i, received ? " ok " : "FAIL", res[i].received, A2A_BURST_WRITES,
-		       res[i].recv_errors, (unsigned long long)res[i].recv_step_sum,
-		       (unsigned long long)want_sum);
-		failed += !sent + !counted + !received;
+		printf("rank %u -> rank %u: [%s] %u tokens: %u of %u writes posted with %u "
+		       "doorbells (largest batch %u, at most %u outstanding), %u completed\n",
+		       r->rank, i, sent ? " ok " : "FAIL", out, p->writes_posted, p->writes_wanted,
+		       p->doorbells, p->largest_batch, p->max_outstanding, p->send_completed);
+		if (p->send_error)
+			printf("rank %u -> rank %u: the device failed write %#llx with error %u; "
+			       "nothing was posted after that\n",
+			       r->rank, i, (unsigned long long)p->send_error_req_id, p->send_error);
+		if (p->place_error)
+			printf("rank %u -> rank %u: a work request could not be built or placed\n",
+			       r->rank, i);
+
+		if (p->count_arrived)
+			printf("rank %u <- rank %u: [%s] count arrived and says %u tokens (want "
+			       "%u); %u of %u data writes arrived; %llu rounds\n",
+			       r->rank, i, received ? " ok " : "FAIL", p->tokens_expected, in,
+			       p->data_writes_arrived, a2a_data_writes(p->tokens_expected),
+			       (unsigned long long)p->rounds);
+		else
+			printf("rank %u <- rank %u: [FAIL] the count never arrived; %u data writes "
+			       "did; %llu rounds\n",
+			       r->rank, i, p->data_writes_arrived, (unsigned long long)p->rounds);
+		if (p->recv_error)
+			printf("rank %u <- rank %u: the device reported error %u for an arrival\n",
+			       r->rank, i, p->recv_error);
+		if (p->timed_out)
+			printf("rank %u: gave up waiting for rank %u after %llu rounds\n", r->rank,
+			       i, (unsigned long long)p->rounds);
+		failed += !sent + !received;
 	}
 
 	free(res);
@@ -293,7 +309,7 @@ int main(int argc, char **argv)
 	if (failed == 0)
 		failed = ping(&r);
 	if (failed == 0)
-		failed = burst(&r);
+		failed = dispatch(&r);
 
 	a2a_rank_teardown(&r);
 	printf("rank %ld: %s\n", rank, failed ? "FAIL" : "PASS");

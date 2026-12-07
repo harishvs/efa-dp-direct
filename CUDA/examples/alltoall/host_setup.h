@@ -184,6 +184,12 @@ struct efa_cuda_host_context *a2a_dp_open(int major, int minor, int subminor);
  */
 #define A2A_POLL_LIMIT (UINT64_C(1) << 28)
 
+/*
+ * The same for the exchange, counted in rounds of its loop. A whole direction
+ * with one peer takes a few hundred rounds; this many is a few seconds.
+ */
+#define A2A_ROUND_LIMIT (UINT64_C(1) << 22)
+
 #define A2A_SQ_DEPTH 1024
 #define A2A_CQ_DEPTH 1024
 

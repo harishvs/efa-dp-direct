@@ -802,6 +802,7 @@ static int gpu_job_create(struct a2a_rank *r)
 	r->job.recv_meta = r->bufs.recv_meta.mem.addr;
 	r->job.send_buf_lkey = r->bufs.send_buf.mr->lkey;
 	r->job.poll_limit = A2A_POLL_LIMIT;
+	r->job.round_limit = A2A_ROUND_LIMIT;
 	ret = upload(routes, r->nranks * sizeof(*routes), &r->job.routes);
 
 	free(routes);

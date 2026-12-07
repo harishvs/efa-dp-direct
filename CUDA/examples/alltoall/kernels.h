@@ -82,38 +82,53 @@ struct a2a_ping_result {
  */
 int a2a_gpu_ping(const struct a2a_gpu_job *job, struct a2a_ping_result *results);
 
-/* More writes to each peer than its send queue or completion queues hold. */
-#define A2A_BURST_WRITES 4096
+/* Threads in the block that serves one peer: one leader and its workers. */
+#define A2A_BLOCK_THREADS 32
 
-/* How a burst to and from one peer went, as the kernel saw it. */
-struct a2a_burst_result {
-	uint64_t iterations;      /* times round the post-and-poll loop */
-	uint64_t held_back;       /* of those, how often the limit stopped a post */
-	uint64_t recv_step_sum;   /* sum of the step numbers of the writes that arrived */
-	uint32_t limit;           /* most writes allowed to be posted and not yet completed */
-	uint32_t max_outstanding; /* most that ever were */
-	uint32_t sent;
+/*
+ * How many tokens rank `src` sends rank `dst`. Every rank computes this for
+ * the pairs it sends on. A receiver is never told it in advance and learns it
+ * from the count the sender writes; the host uses it afterwards to check what
+ * the GPU learned.
+ */
+uint32_t a2a_token_count(uint32_t src, uint32_t dst, uint32_t nranks);
+
+/* How one direction of the exchange with one peer went, as the kernel saw it. */
+struct a2a_phase_result {
+	uint64_t rounds;            /* times round the post-and-poll loop */
+	uint64_t send_error_req_id; /* the request id of the first send that failed */
+	uint32_t writes_wanted;     /* one for the count, plus the data writes */
+	uint32_t writes_posted;
+	uint32_t doorbells;         /* batches flushed */
+	uint32_t largest_batch;
+	uint32_t max_outstanding;   /* most writes ever posted and not yet completed */
 	uint32_t send_completed;
-	uint32_t send_errors;
-	uint32_t received;
-	uint32_t recv_errors;
+	uint32_t send_error;        /* the device's error code for that send; 0 is none */
+	uint32_t place_error;       /* a work request could not be built or placed */
+	uint32_t count_arrived;     /* the peer's count has arrived */
+	uint32_t tokens_expected;   /* what it said; meaningful once count_arrived is set */
+	uint32_t data_writes_arrived;
+	uint32_t recv_error;        /* the device's error code for the first failed arrival */
+	uint32_t timed_out;         /* gave up after job->round_limit rounds */
 };
 
 /*
- * Send A2A_BURST_WRITES one-token writes to every peer, one per doorbell, and
- * receive as many from it. This is more than the send queue has entries, so
- * it only works if the kernel keeps count: the library does not track how
- * many work requests are posted and not yet completed, and posting into a
- * full queue overwrites entries the device has not sent yet. Every write also
- * produces a send completion that has to be retired, or the completion queue
- * fills up the same way.
+ * The dispatch half of the exchange. For every peer, one kernel block of
+ * A2A_BLOCK_THREADS threads sends that peer a2a_token_count() tokens and
+ * receives the peer's tokens.
  *
- * Write number i carries i as the step in its immediate data, so the sum of
- * the steps received tells the host that each write arrived once.
+ * Sending: first one write whose payload is the token count, carried inside
+ * the work request, then the tokens, A2A_TOKENS_PER_WRITE to a write, in
+ * batches of at most as many writes as the device takes per doorbell.
  *
+ * Receiving: arrivals are counted. The block is finished with a peer when it
+ * has that peer's count and as many data writes as the count calls for, in
+ * whatever order they came.
+ *
+ * `results` has job->nranks elements; results[job->rank] is left zeroed.
  * Returns 0 when the kernel ran, whatever it found, and a negative errno
  * value when it could not be run.
  */
-int a2a_gpu_burst(const struct a2a_gpu_job *job, struct a2a_burst_result *results);
+int a2a_gpu_dispatch(const struct a2a_gpu_job *job, struct a2a_phase_result *results);
 
 #endif
