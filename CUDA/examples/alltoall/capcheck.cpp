@@ -47,19 +47,20 @@ static int check_qp(const struct a2a_device *dev, bool cq_in_gpu_memory)
 	struct ibv_qp_attr attr = {};
 	struct a2a_cq send_cq, recv_cq;
 	struct a2a_qp qp;
+	uint32_t qkey = a2a_random_qkey();
 	int failed = 1;
 
 	if (a2a_cq_create(dev, &send_cq, CQ_DEPTH, cq_in_gpu_memory) != 0)
 		goto out;
 	if (a2a_cq_create(dev, &recv_cq, CQ_DEPTH, cq_in_gpu_memory) != 0)
 		goto out_send_cq;
-	if (a2a_qp_create(dev, &qp, &send_cq, &recv_cq, SQ_DEPTH) != 0)
+	if (qkey == 0 || a2a_qp_create(dev, &qp, &send_cq, &recv_cq, SQ_DEPTH, qkey) != 0)
 		goto out_no_qp;
 
 	if (ibv_query_qp(qp.qp, &attr, IBV_QP_STATE | IBV_QP_QKEY, &init_attr) == 0) {
-		printf("         queue pair %u, qkey 0x%08x, state %s\n", qp.qp_num, qp.qkey,
+		printf("         queue pair %u, qkey 0x%08x, state %s\n", qp.qp_num, qkey,
 		       attr.qp_state == IBV_QPS_RTS ? "ready to send" : "NOT ready");
-		failed = attr.qp_state != IBV_QPS_RTS || attr.qkey != qp.qkey;
+		failed = attr.qp_state != IBV_QPS_RTS || attr.qkey != qkey;
 	}
 
 	printf("  [%s] queue pair that needs no posted receives and allows inline writes\n",

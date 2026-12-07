@@ -26,14 +26,21 @@ CUDA_HOME ?= /usr/local/cuda
 HAVE_CUDA := $(shell test -f $(CUDA_HOME)/include/cuda.h && echo yes)
 
 ifeq ($(HAVE_EFADV)$(HAVE_CUDA),yesyes)
-HOST_PROGS = $(BUILDDIR)/capcheck
+HOST_PROGS = $(BUILDDIR)/capcheck $(BUILDDIR)/alltoall
 endif
 
 all: $(TESTS) $(HOST_PROGS)
 
-$(BUILDDIR)/capcheck: capcheck.cpp host_setup.cpp host_setup.h common.h | $(BUILDDIR)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(CUDA_HOME)/include capcheck.cpp host_setup.cpp -o $@ \
-		-libverbs -lefa -lcuda
+HOST_SETUP = host_setup.cpp bootstrap.cpp
+HOST_SETUP_DEPS = $(HOST_SETUP) host_setup.h bootstrap.h common.h
+HOST_FLAGS = $(CXXFLAGS) $(INCLUDES) -I$(CUDA_HOME)/include
+HOST_LIBS = -libverbs -lefa -lcuda
+
+$(BUILDDIR)/capcheck: capcheck.cpp $(HOST_SETUP_DEPS) | $(BUILDDIR)
+	$(CXX) $(HOST_FLAGS) capcheck.cpp $(HOST_SETUP) -o $@ $(HOST_LIBS)
+
+$(BUILDDIR)/alltoall: main.cpp $(HOST_SETUP_DEPS) | $(BUILDDIR)
+	$(CXX) $(HOST_FLAGS) main.cpp $(HOST_SETUP) -o $@ $(HOST_LIBS)
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)

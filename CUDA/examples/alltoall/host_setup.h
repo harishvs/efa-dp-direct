@@ -11,6 +11,8 @@
 #include <infiniband/efadv.h>
 #include <infiniband/verbs.h>
 
+#include "common.h"
+
 /*
  * Host-side setup. Everything here runs on the CPU, once, before any data
  * moves: it creates the resources the GPU will drive and then stays off the
@@ -98,7 +100,6 @@ void a2a_cq_destroy(struct a2a_cq *cq);
 struct a2a_qp {
 	struct ibv_qp *qp;
 	uint32_t qp_num;
-	uint32_t qkey; /* chosen here at random; a peer needs it to send to this QP */
 
 	/* Filled by a2a_qp_map_to_gpu(). */
 	struct efadv_wq_attr sq; /* host view of the send ring and its doorbell */
@@ -108,8 +109,15 @@ struct a2a_qp {
 };
 
 /*
+ * A qkey is a number a sender must quote to reach a queue pair. Picking it at
+ * random means a process left over from an earlier run, which still knows the
+ * old one, cannot reach a new queue pair by accident. Returns 0 on failure.
+ */
+uint32_t a2a_random_qkey(void);
+
+/*
  * Create a queue pair with room for `sq_depth` outstanding sends (a power of
- * two) and move it to the ready-to-send state.
+ * two), give it `qkey`, and move it to the ready-to-send state.
  *
  * The queue pair is created so that an arriving write-with-immediate is
  * reported without consuming a posted receive. The example relies on that and
@@ -119,7 +127,7 @@ struct a2a_qp {
  * Returns 0 or a negative errno value.
  */
 int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq *send_cq,
-		  struct a2a_cq *recv_cq, uint32_t sq_depth);
+		  struct a2a_cq *recv_cq, uint32_t sq_depth, uint32_t qkey);
 
 /*
  * Ask the device where the queue pair's rings and doorbells are, then make the
@@ -155,5 +163,40 @@ struct a2a_buffers {
  */
 int a2a_buffers_create(const struct a2a_device *dev, struct a2a_buffers *bufs, uint32_t nranks);
 void a2a_buffers_destroy(struct a2a_buffers *bufs);
+
+#define A2A_SQ_DEPTH 1024
+#define A2A_CQ_DEPTH 1024
+
+/* What one rank holds for one other rank. */
+struct a2a_peer {
+	struct a2a_cq send_cq;
+	struct a2a_cq recv_cq;
+	struct a2a_qp qp;
+	struct ibv_ah *ah;
+	uint16_t ah_num; /* the number a work request names the peer by; local to this rank */
+};
+
+/* Everything one rank sets up on the host before the GPU takes over. */
+struct a2a_rank {
+	uint32_t rank;
+	uint32_t nranks;
+	uint32_t qkey;           /* shared by all of this rank's queue pairs */
+	bool gpu_ready;
+	struct a2a_device dev;
+	struct a2a_buffers bufs;
+	struct a2a_peer *peer;   /* nranks entries; the entry for this rank itself is unused */
+	struct peer_info *info;  /* nranks entries, one per rank, after the startup exchange */
+};
+
+/*
+ * Set up one rank: open the device, create the buffers and one queue pair per
+ * peer, swap addresses with every other rank over TCP (see bootstrap.h), and
+ * create an address handle for each peer. `device_name` may be NULL.
+ *
+ * Returns 0 or a negative errno value. On failure everything is torn down.
+ */
+int a2a_rank_setup(struct a2a_rank *r, uint32_t rank, uint32_t nranks, const char *device_name,
+		   int gpu_index, const char *root_host, uint16_t port);
+void a2a_rank_teardown(struct a2a_rank *r);
 
 #endif

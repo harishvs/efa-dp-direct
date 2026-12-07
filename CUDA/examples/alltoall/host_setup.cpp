@@ -10,6 +10,9 @@
 
 #include <cuda.h>
 
+#include <cstdlib>
+
+#include "bootstrap.h"
 #include "common.h"
 #include "host_setup.h"
 
@@ -373,26 +376,29 @@ static int qp_make_ready(struct ibv_qp *qp, uint32_t qkey)
 	return ibv_modify_qp(qp, &attr, IBV_QP_STATE | IBV_QP_SQ_PSN);
 }
 
+uint32_t a2a_random_qkey(void)
+{
+	uint32_t qkey = 0;
+
+	while (qkey == 0) {
+		if (getrandom(&qkey, sizeof(qkey), 0) != sizeof(qkey)) {
+			fprintf(stderr, "cannot get a random qkey: %s\n", strerror(errno));
+			return 0;
+		}
+		/* The kernel keeps qkeys with the top bit set for privileged processes. */
+		qkey &= 0x7fffffff;
+	}
+	return qkey;
+}
+
 int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq *send_cq,
-		  struct a2a_cq *recv_cq, uint32_t sq_depth)
+		  struct a2a_cq *recv_cq, uint32_t sq_depth, uint32_t qkey)
 {
 	struct ibv_qp_init_attr_ex attr = {};
 	struct efadv_qp_init_attr efa_attr = {};
 	int ret;
 
 	memset(qp, 0, sizeof(*qp));
-
-	/*
-	 * A random qkey means a process left over from an earlier run, which
-	 * still knows the old one, cannot reach this queue pair by accident.
-	 */
-	if (getrandom(&qp->qkey, sizeof(qp->qkey), 0) != sizeof(qp->qkey)) {
-		ret = -errno;
-		fprintf(stderr, "cannot get a random qkey: %s\n", strerror(-ret));
-		return ret;
-	}
-	/* The kernel keeps qkeys with the top bit set for privileged processes. */
-	qp->qkey &= 0x7fffffff;
 
 	attr.qp_type = IBV_QPT_DRIVER;
 	attr.comp_mask = IBV_QP_INIT_ATTR_PD | IBV_QP_INIT_ATTR_SEND_OPS_FLAGS;
@@ -418,7 +424,7 @@ int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq
 		return ret;
 	}
 
-	ret = qp_make_ready(qp->qp, qp->qkey);
+	ret = qp_make_ready(qp->qp, qkey);
 	if (ret != 0) {
 		fprintf(stderr, "%s: cannot make the queue pair ready: %s\n", dev->name,
 			strerror(ret));
@@ -567,4 +573,158 @@ void a2a_buffers_destroy(struct a2a_buffers *bufs)
 	region_destroy(&bufs->send_buf);
 	region_destroy(&bufs->recv_meta);
 	region_destroy(&bufs->recv_slots);
+}
+
+static void peer_destroy(struct a2a_peer *peer)
+{
+	if (peer->ah)
+		ibv_destroy_ah(peer->ah);
+	a2a_qp_destroy(&peer->qp);
+	a2a_cq_destroy(&peer->recv_cq);
+	a2a_cq_destroy(&peer->send_cq);
+}
+
+/* The queues this rank uses with one peer: a queue pair on its own two completion queues. */
+static int peer_create_queues(const struct a2a_rank *r, struct a2a_peer *peer)
+{
+	bool in_gpu = r->dev.attr.device_caps & EFADV_DEVICE_ATTR_CAPS_CQ_WITH_EXT_MEM_DMABUF;
+	int ret;
+
+	ret = a2a_cq_create(&r->dev, &peer->send_cq, A2A_CQ_DEPTH, in_gpu);
+	if (ret == 0)
+		ret = a2a_cq_create(&r->dev, &peer->recv_cq, A2A_CQ_DEPTH, in_gpu);
+	if (ret == 0)
+		ret = a2a_qp_create(&r->dev, &peer->qp, &peer->send_cq, &peer->recv_cq,
+				    A2A_SQ_DEPTH, r->qkey);
+	if (ret == 0)
+		ret = a2a_qp_map_to_gpu(&r->dev, &peer->qp);
+	return ret;
+}
+
+/*
+ * Turn a peer's address into an address handle, then ask for the handle's
+ * number. The number is what a work request built on the GPU carries. The
+ * kernel assigned it to this rank's handle, so it means nothing to any other
+ * rank and is never sent anywhere.
+ */
+static int peer_create_ah(const struct a2a_rank *r, struct a2a_peer *peer,
+			  const struct peer_info *info)
+{
+	struct ibv_ah_attr attr = {};
+	struct efadv_ah_attr efa_attr = {};
+	int ret;
+
+	attr.port_num = 1;
+	attr.is_global = 1;
+	memcpy(attr.grh.dgid.raw, info->gid, sizeof(info->gid));
+
+	peer->ah = ibv_create_ah(r->dev.pd, &attr);
+	if (!peer->ah) {
+		ret = -errno;
+		fprintf(stderr, "cannot create an address handle for rank %u: %s\n", info->rank,
+			strerror(-ret));
+		return ret;
+	}
+
+	ret = efadv_query_ah(peer->ah, &efa_attr, sizeof(efa_attr));
+	if (ret != 0) {
+		fprintf(stderr, "cannot query the address handle for rank %u: %s\n", info->rank,
+			strerror(ret));
+		return -ret;
+	}
+	peer->ah_num = efa_attr.ahn;
+	return 0;
+}
+
+/* This rank's record for the startup exchange: how every other rank reaches it. */
+static void fill_my_info(const struct a2a_rank *r, struct peer_info *mine)
+{
+	memset(mine, 0, sizeof(*mine));
+	memcpy(mine->gid, r->dev.gid.raw, sizeof(mine->gid));
+	mine->recv_slots_addr = r->bufs.recv_slots.mem.addr;
+	mine->recv_meta_addr = r->bufs.recv_meta.mem.addr;
+	mine->rank = r->rank;
+	mine->qkey = r->qkey;
+	mine->recv_slots_rkey = r->bufs.recv_slots.mr->rkey;
+	mine->recv_meta_rkey = r->bufs.recv_meta.mr->rkey;
+	for (uint32_t i = 0; i < r->nranks; i++) {
+		if (i != r->rank)
+			mine->qp_num[i] = r->peer[i].qp.qp_num;
+	}
+}
+
+int a2a_rank_setup(struct a2a_rank *r, uint32_t rank, uint32_t nranks, const char *device_name,
+		   int gpu_index, const char *root_host, uint16_t port)
+{
+	struct peer_info mine;
+	int ret;
+
+	memset(r, 0, sizeof(*r));
+	if (nranks < 2 || nranks > A2A_MAX_RANKS || rank >= nranks) {
+		fprintf(stderr, "rank %u of %u is not valid (2 to %d ranks)\n", rank, nranks,
+			A2A_MAX_RANKS);
+		return -EINVAL;
+	}
+	r->rank = rank;
+	r->nranks = nranks;
+
+	r->peer = (struct a2a_peer *)calloc(nranks, sizeof(*r->peer));
+	r->info = (struct peer_info *)calloc(nranks, sizeof(*r->info));
+	r->qkey = a2a_random_qkey();
+	if (!r->peer || !r->info || r->qkey == 0) {
+		ret = -ENOMEM;
+		goto err;
+	}
+
+	ret = a2a_device_open(&r->dev, device_name);
+	if (ret != 0)
+		goto err;
+	if (a2a_device_check_caps(&r->dev, stderr) != 0) {
+		ret = -ENOTSUP;
+		goto err;
+	}
+	ret = a2a_gpu_init(gpu_index);
+	if (ret != 0)
+		goto err;
+	r->gpu_ready = true;
+
+	ret = a2a_buffers_create(&r->dev, &r->bufs, nranks);
+	for (uint32_t i = 0; ret == 0 && i < nranks; i++) {
+		if (i != rank)
+			ret = peer_create_queues(r, &r->peer[i]);
+	}
+	if (ret != 0)
+		goto err;
+
+	fill_my_info(r, &mine);
+	ret = a2a_allgather(rank, nranks, root_host, port, &mine, r->info);
+	if (ret != 0) {
+		fprintf(stderr, "rank %u: the startup exchange failed: %s\n", rank, strerror(-ret));
+		goto err;
+	}
+
+	for (uint32_t i = 0; ret == 0 && i < nranks; i++) {
+		if (i != rank)
+			ret = peer_create_ah(r, &r->peer[i], &r->info[i]);
+	}
+	if (ret != 0)
+		goto err;
+	return 0;
+
+err:
+	a2a_rank_teardown(r);
+	return ret;
+}
+
+void a2a_rank_teardown(struct a2a_rank *r)
+{
+	for (uint32_t i = 0; r->peer && i < r->nranks; i++)
+		peer_destroy(&r->peer[i]);
+	a2a_buffers_destroy(&r->bufs);
+	if (r->gpu_ready)
+		a2a_gpu_fini();
+	a2a_device_close(&r->dev);
+	free(r->info);
+	free(r->peer);
+	memset(r, 0, sizeof(*r));
 }
