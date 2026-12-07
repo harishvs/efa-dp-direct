@@ -175,6 +175,8 @@ struct block_shared {
 	uint32_t batch;      /* writes in the batch the leader reserved, 0 for none */
 	uint32_t first;      /* number of the first write in it */
 	uint32_t done;       /* the leader's decision to leave the loop */
+	uint32_t failed;     /* and whether that is because the phase failed */
+	uint32_t tokens;     /* how many tokens the combine sends back */
 	uint32_t place_error;
 	/* What each thread found at its position of a completion queue. */
 	uint8_t pending[A2A_BLOCK_THREADS];
@@ -193,24 +195,31 @@ __device__ static uint32_t pending_prefix(const struct block_shared *s)
 	return n;
 }
 
+/* What the stand-in for the expert computation does to each byte of a token. */
+__host__ __device__ static inline uint8_t expert_byte(uint8_t in)
+{
+	return in ^ 0xa5;
+}
+
 /*
- * Build write number `w` of this rank's dispatch to `peer` in `wr`. Number 0
- * is the count; number k > 0 carries the k-th group of tokens.
+ * Build write number `w` of this rank's writes to `peer` in direction `dir`,
+ * in `wr`. Number 0 is the count; number k > 0 carries the k-th group of
+ * tokens.
  */
 __device__ static int build_write(const struct a2a_gpu_job *job, efa_cuda_qp *qp,
-				  const struct a2a_route *route, uint32_t peer, uint32_t w,
-				  uint32_t tokens, uint8_t *wr)
+				  const struct a2a_route *route, uint32_t peer, uint32_t dir,
+				  uint32_t w, uint32_t tokens, uint8_t *wr)
 {
 	EfaCudaWrBuilder builder(&qp->sq.wr_ctx, wr);
+	uint64_t req_id = ((uint64_t)dir << 32) | w;
 	int ret;
 
 	if (w == 0) {
 		/* Four bytes: small enough to travel inside the work request. */
 		ret = builder.init_rdma_write_imm(
-			w, route->recv_meta_rkey,
-			route->recv_meta_addr +
-				a2a_recv_meta_offset(A2A_DIR_DISPATCH, job->rank, job->nranks),
-			pack_imm(0, job->rank, A2A_KIND_DISPATCH_META));
+			req_id, route->recv_meta_rkey,
+			route->recv_meta_addr + a2a_recv_meta_offset(dir, job->rank, job->nranks),
+			pack_imm(0, job->rank, a2a_meta_kind(dir)));
 		if (ret == 0)
 			ret = builder.set_inline_data(&tokens, sizeof(tokens));
 	} else {
@@ -220,11 +229,10 @@ __device__ static int build_write(const struct a2a_gpu_job *job, efa_cuda_qp *qp
 		uint64_t offset = (uint64_t)first_token * A2A_TOKEN_BYTES;
 
 		ret = builder.init_rdma_write_imm(
-			w, route->recv_slots_rkey,
+			req_id, route->recv_slots_rkey,
 			route->recv_slots_addr +
-				a2a_recv_slot_offset(A2A_DIR_DISPATCH, job->rank, job->nranks) +
-				offset,
-			pack_imm(0, job->rank, A2A_KIND_DISPATCH_DATA));
+				a2a_recv_slot_offset(dir, job->rank, job->nranks) + offset,
+			pack_imm(0, job->rank, a2a_data_kind(dir)));
 		if (ret == 0)
 			ret = builder.set_sge(job->send_buf_lkey,
 					      job->send_buf + a2a_send_slot_offset(peer) + offset,
@@ -235,50 +243,52 @@ __device__ static int build_write(const struct a2a_gpu_job *job, efa_cuda_qp *qp
 }
 
 /*
- * One block per peer, A2A_BLOCK_THREADS threads per block. The block owns its
- * peer's queue pair and both of its completion queues, so no other block ever
- * touches them.
- *
- * Inside the block the calls that a queue wants made by one thread at a time
- * (reserve a batch, ring the doorbell, retire completions) are made by
- * thread 0, the leader, and only by it. The other threads do what is safe to
- * do side by side: build a work request and place it at their own index of
- * the batch, and look at their own position of a completion queue. The
- * __syncthreads() calls are the hand-overs between the two.
+ * What has arrived from the peer, per direction. It outlives a phase on
+ * purpose: a peer that is done with its dispatch starts its combine at once,
+ * so combine writes can arrive while this block is still in its dispatch
+ * phase, and they have to be counted when they are seen.
  */
-__global__ void dispatch_kernel(struct a2a_gpu_job job, struct a2a_phase_result *results)
+struct arrivals {
+	uint32_t count_arrived[A2A_NUM_DIRS];
+	uint32_t tokens_expected[A2A_NUM_DIRS];
+	uint32_t data_writes[A2A_NUM_DIRS];
+	uint32_t error; /* the device's error code for the first failed arrival */
+};
+
+/*
+ * One direction of the exchange with one peer: send `tokens` tokens from this
+ * rank's send slot for the peer, and wait until everything the peer sends in
+ * the same direction has arrived. Called by every thread of the block.
+ * Returns nonzero, to every thread alike, when the phase failed.
+ *
+ * The calls that a queue wants made by one thread at a time (reserve a batch,
+ * ring the doorbell, retire completions) are made by thread 0, the leader,
+ * and only by it. The other threads do what is safe to do side by side: build
+ * a work request and place it at their own index of the batch, and look at
+ * their own position of a completion queue. The __syncthreads() calls are the
+ * hand-overs between the two. `rx` and `res` are the leader's.
+ */
+__device__ static uint32_t run_phase(const struct a2a_gpu_job *job, struct block_shared *s,
+				     uint32_t peer, uint32_t dir, uint32_t tokens,
+				     struct arrivals *rx, struct a2a_phase_result *res)
 {
-	__shared__ struct block_shared s;
-	uint32_t peer = blockIdx.x;
 	uint32_t tid = threadIdx.x;
 	bool leader = tid == 0;
-	efa_cuda_qp *qp = &((efa_cuda_qp *)job.queues.qps)[peer];
-	efa_cuda_cq *send_cq = &((efa_cuda_cq *)job.queues.send_cqs)[peer];
-	efa_cuda_cq *recv_cq = &((efa_cuda_cq *)job.queues.recv_cqs)[peer];
-	const struct a2a_route *route = &((const struct a2a_route *)job.routes)[peer];
+	efa_cuda_qp *qp = &((efa_cuda_qp *)job->queues.qps)[peer];
+	efa_cuda_cq *send_cq = &((efa_cuda_cq *)job->queues.send_cqs)[peer];
+	efa_cuda_cq *recv_cq = &((efa_cuda_cq *)job->queues.recv_cqs)[peer];
+	const struct a2a_route *route = &((const struct a2a_route *)job->routes)[peer];
 	uint64_t wr[sizeof(struct efa_io_tx_wqe_128) / sizeof(uint64_t)];
-	void *wc;
-
-	if (peer == job.rank)
-		return;
-
-	/* Routing, reduced to its result: how many tokens go to this peer. */
-	const uint32_t tokens = token_count(job.rank, peer, job.nranks);
-	uint8_t *out = (uint8_t *)job.send_buf + a2a_send_slot_offset(peer);
-
-	for (uint32_t b = tid; b < tokens * A2A_TOKEN_BYTES; b += A2A_BLOCK_THREADS)
-		out[b] = token_byte(job.rank, peer, b / A2A_TOKEN_BYTES, b % A2A_TOKEN_BYTES);
-
-	/* Only the leader reads or writes the rest of this function's state. */
-	struct a2a_phase_result res = {};
 	uint32_t outstanding = 0; /* posted, send completion not yet retired */
 	const uint32_t limit = min(qp->sq.wq.max_wqes, send_cq->num_entries);
 	const uint32_t max_batch = min(qp->sq.wq.max_batch, (uint32_t)A2A_BLOCK_THREADS);
+	void *wc;
 
-	res.writes_wanted = 1 + a2a_data_writes(tokens);
+	res->writes_wanted = 1 + a2a_data_writes(tokens);
 	if (leader) {
-		s.done = 0;
-		s.place_error = 0;
+		s->done = 0;
+		s->failed = 0;
+		s->place_error = 0;
 	}
 	__syncthreads();
 
@@ -293,24 +303,24 @@ __global__ void dispatch_kernel(struct a2a_gpu_job job, struct a2a_phase_result 
 		 * no such count and does not check for a full queue.
 		 */
 		if (leader) {
-			uint32_t n = min(res.writes_wanted - res.writes_posted, max_batch);
+			uint32_t n = min(res->writes_wanted - res->writes_posted, max_batch);
 
 			n = min(n, limit - outstanding);
-			if (res.send_error || res.recv_error || res.place_error)
+			if (res->send_error || rx->error || res->place_error)
 				n = 0; /* after an error, post nothing more */
 			if (n > 0)
 				efa_cuda_start_sq_batch(qp, n);
-			s.batch = n;
-			s.first = res.writes_posted;
+			s->batch = n;
+			s->first = res->writes_posted;
 		}
 		__syncthreads();
 
 		/* Fill. Thread i builds one write and places it at index i of the batch. */
-		if (tid < s.batch) {
-			if (build_write(&job, qp, route, peer, s.first + tid, tokens,
+		if (tid < s->batch) {
+			if (build_write(job, qp, route, peer, dir, s->first + tid, tokens,
 					(uint8_t *)wr) != 0 ||
 			    efa_cuda_sq_batch_place_wr(qp, tid, wr) != 0)
-				s.place_error = 1; /* any thread may set it; none clears it */
+				s->place_error = 1; /* any thread may set it; none clears it */
 		}
 		__syncthreads();
 
@@ -318,25 +328,25 @@ __global__ void dispatch_kernel(struct a2a_gpu_job job, struct a2a_phase_result 
 		 * Publish: one doorbell for the whole batch. A batch with a
 		 * work request that could not be built is not published.
 		 */
-		if (leader && s.batch > 0) {
-			if (s.place_error) {
-				res.place_error = 1;
+		if (leader && s->batch > 0) {
+			if (s->place_error) {
+				res->place_error = 1;
 			} else {
 				efa_cuda_flush_sq_wrs(qp);
-				res.writes_posted += s.batch;
-				outstanding += s.batch;
-				res.doorbells++;
-				res.largest_batch = max(res.largest_batch, s.batch);
-				res.max_outstanding = max(res.max_outstanding, outstanding);
+				res->writes_posted += s->batch;
+				outstanding += s->batch;
+				res->doorbells++;
+				res->largest_batch = max(res->largest_batch, s->batch);
+				res->max_outstanding = max(res->max_outstanding, outstanding);
 			}
 		}
 
 		/* Send completions: every thread looks at its own position. */
 		wc = efa_cuda_cq_poll(send_cq, tid);
-		s.pending[tid] = wc != NULL;
+		s->pending[tid] = wc != NULL;
 		if (wc) {
-			s.error[tid] = efa_cuda_wc_read_vendor_err(wc);
-			s.req_id[tid] = efa_cuda_wc_read_req_id(wc);
+			s->error[tid] = efa_cuda_wc_read_vendor_err(wc);
+			s->req_id[tid] = efa_cuda_wc_read_req_id(wc);
 		}
 		__syncthreads();
 
@@ -346,75 +356,138 @@ __global__ void dispatch_kernel(struct a2a_gpu_job job, struct a2a_phase_result 
 		 * retiring past the empty one would lose it when it arrives.
 		 */
 		if (leader) {
-			uint32_t n = pending_prefix(&s);
+			uint32_t n = pending_prefix(s);
 
 			for (uint32_t i = 0; i < n; i++) {
-				if (s.error[i] && !res.send_error) {
-					res.send_error = s.error[i];
-					res.send_error_req_id = s.req_id[i];
+				if (s->error[i] && !res->send_error) {
+					res->send_error = s->error[i];
+					res->send_error_req_id = s->req_id[i];
 				}
 			}
 			if (n > 0)
 				efa_cuda_cq_pop(send_cq, n);
-			res.send_completed += n;
+			res->send_completed += n;
 			outstanding -= n;
 		}
 		__syncthreads();
 
 		/* Arrivals, the same way. */
 		wc = efa_cuda_cq_poll(recv_cq, tid);
-		s.pending[tid] = wc != NULL;
+		s->pending[tid] = wc != NULL;
 		if (wc) {
-			s.error[tid] = efa_cuda_wc_read_vendor_err(wc);
-			s.imm[tid] = efa_cuda_wc_read_imm_data(wc);
+			s->error[tid] = efa_cuda_wc_read_vendor_err(wc);
+			s->imm[tid] = efa_cuda_wc_read_imm_data(wc);
 		}
 		__syncthreads();
 
 		if (leader) {
-			uint32_t n = pending_prefix(&s);
+			uint32_t n = pending_prefix(s);
 
 			/*
-			 * Count, do not sequence. The count and the data writes
-			 * can arrive in any order, so the only question asked of
-			 * an arrival is which of the two it is.
+			 * Count, do not sequence. A count and the data writes it
+			 * counts can arrive in any order, so the only questions
+			 * asked of an arrival are which direction it belongs to
+			 * and which of the two it is.
 			 */
 			for (uint32_t i = 0; i < n; i++) {
-				if (s.error[i]) {
-					if (!res.recv_error)
-						res.recv_error = s.error[i];
-				} else if (imm_kind(s.imm[i]) == A2A_KIND_DISPATCH_META) {
+				uint32_t kind = imm_kind(s->imm[i]);
+				uint32_t d = a2a_kind_dir(kind);
+
+				if (s->error[i]) {
+					if (!rx->error)
+						rx->error = s->error[i];
+				} else if (a2a_kind_is_meta(kind)) {
 					/* The count is in memory by the time its completion shows. */
-					res.tokens_expected = *(const uint32_t *)(
-						job.recv_meta + a2a_recv_meta_offset(A2A_DIR_DISPATCH,
-										     peer, job.nranks));
-					res.count_arrived = 1;
+					rx->tokens_expected[d] = *(const uint32_t *)(
+						job->recv_meta +
+						a2a_recv_meta_offset(d, peer, job->nranks));
+					rx->count_arrived[d] = 1;
 				} else {
-					res.data_writes_arrived++;
+					rx->data_writes[d]++;
 				}
 			}
 			if (n > 0)
 				efa_cuda_cq_pop(recv_cq, n);
 
-			res.rounds++;
+			res->rounds++;
 
-			bool sent = res.writes_posted == res.writes_wanted && outstanding == 0;
-			bool received = res.count_arrived &&
-					res.data_writes_arrived ==
-						a2a_data_writes(res.tokens_expected);
-			bool failed = (res.send_error || res.recv_error || res.place_error) &&
-				      outstanding == 0;
+			bool sent = res->writes_posted == res->writes_wanted && outstanding == 0;
+			bool received = rx->count_arrived[dir] &&
+					rx->data_writes[dir] ==
+						a2a_data_writes(rx->tokens_expected[dir]);
+			bool error = res->send_error || rx->error || res->place_error;
 
-			if (res.rounds >= job.round_limit)
-				res.timed_out = 1;
-			s.done = (sent && received) || failed || res.timed_out;
+			if (res->rounds >= job->round_limit)
+				res->timed_out = 1;
+			/* After an error, stay only to retire what is still outstanding. */
+			s->failed = res->timed_out || (error && outstanding == 0);
+			s->done = (sent && received) || s->failed;
 		}
 		__syncthreads();
-		if (s.done)
+		if (s->done)
 			break;
 	}
 
-	if (leader)
-		results[peer] = res;
+	if (leader) {
+		res->count_arrived = rx->count_arrived[dir];
+		res->tokens_expected = rx->tokens_expected[dir];
+		res->data_writes_arrived = rx->data_writes[dir];
+		res->recv_error = rx->error;
+	}
+	return s->failed;
+}
+
+/*
+ * One block per peer, A2A_BLOCK_THREADS threads per block. The block owns its
+ * peer's queue pair and both of its completion queues, so no other block ever
+ * touches them, and the whole exchange with one peer is the business of one
+ * block: send it tokens, receive its tokens, work on those, send the results
+ * back, receive the results for the tokens sent.
+ */
+__global__ void exchange_kernel(struct a2a_gpu_job job, struct a2a_phase_result *results)
+{
+	__shared__ struct block_shared s;
+	uint32_t peer = blockIdx.x;
+	uint32_t tid = threadIdx.x;
+	struct a2a_phase_result res[A2A_NUM_DIRS] = {};
+	struct arrivals rx = {};
+
+	if (peer == job.rank)
+		return;
+
+	uint8_t *out = (uint8_t *)job.send_buf + a2a_send_slot_offset(peer);
+
+	/* Routing, reduced to its result: how many tokens go to this peer. */
+	uint32_t tokens = token_count(job.rank, peer, job.nranks);
+
+	for (uint32_t b = tid; b < tokens * A2A_TOKEN_BYTES; b += A2A_BLOCK_THREADS)
+		out[b] = token_byte(job.rank, peer, b / A2A_TOKEN_BYTES, b % A2A_TOKEN_BYTES);
+
+	if (run_phase(&job, &s, peer, A2A_DIR_DISPATCH, tokens, &rx, &res[A2A_DIR_DISPATCH]) == 0) {
+		/*
+		 * The peer's tokens are here. Work on them and send the results
+		 * back: as many as came. The results go into the same send slot,
+		 * which is free again because the phase above does not return
+		 * until every one of its sends has completed.
+		 */
+		const uint8_t *in = (const uint8_t *)job.recv_slots +
+				    a2a_recv_slot_offset(A2A_DIR_DISPATCH, peer, job.nranks);
+
+		if (tid == 0)
+			s.tokens = rx.tokens_expected[A2A_DIR_DISPATCH];
+		__syncthreads();
+		tokens = s.tokens;
+
+		for (uint32_t b = tid; b < tokens * A2A_TOKEN_BYTES; b += A2A_BLOCK_THREADS)
+			out[b] = expert_byte(in[b]);
+
+		run_phase(&job, &s, peer, A2A_DIR_COMBINE, tokens, &rx, &res[A2A_DIR_COMBINE]);
+	}
+
+	if (tid == 0) {
+		results[peer * A2A_NUM_DIRS + A2A_DIR_DISPATCH] = res[A2A_DIR_DISPATCH];
+		results[peer * A2A_NUM_DIRS + A2A_DIR_COMBINE] = res[A2A_DIR_COMBINE];
+	}
 }
 
 static int cuda_failed(cudaError_t err, const char *what)
@@ -513,10 +586,10 @@ out:
 	return ret;
 }
 
-int a2a_gpu_dispatch(const struct a2a_gpu_job *job, struct a2a_phase_result *results)
+int a2a_gpu_exchange(const struct a2a_gpu_job *job, struct a2a_phase_result *results)
 {
 	struct a2a_phase_result *results_gpu = NULL;
-	size_t bytes = job->nranks * sizeof(*results);
+	size_t bytes = job->nranks * A2A_NUM_DIRS * sizeof(*results);
 	int ret = 0;
 
 	if (cuda_failed(cudaMalloc(&results_gpu, bytes), "allocating the results") ||
@@ -525,9 +598,9 @@ int a2a_gpu_dispatch(const struct a2a_gpu_job *job, struct a2a_phase_result *res
 		goto out;
 	}
 
-	dispatch_kernel<<<job->nranks, A2A_BLOCK_THREADS>>>(*job, results_gpu);
-	if (cuda_failed(cudaGetLastError(), "launching the dispatch") ||
-	    cuda_failed(cudaDeviceSynchronize(), "the dispatch") ||
+	exchange_kernel<<<job->nranks, A2A_BLOCK_THREADS>>>(*job, results_gpu);
+	if (cuda_failed(cudaGetLastError(), "launching the exchange") ||
+	    cuda_failed(cudaDeviceSynchronize(), "the exchange") ||
 	    cuda_failed(cudaMemcpy(results, results_gpu, bytes, cudaMemcpyDeviceToHost),
 			"reading the results"))
 		ret = -EIO;

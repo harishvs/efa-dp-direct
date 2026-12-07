@@ -152,6 +152,29 @@ enum a2a_dir {
 	A2A_NUM_DIRS = 2,
 };
 
+/* The two kinds of write a direction is made of, and the way back. */
+A2A_FN uint32_t a2a_meta_kind(uint32_t dir)
+{
+	return dir == A2A_DIR_DISPATCH ? A2A_KIND_DISPATCH_META : A2A_KIND_COMBINE_META;
+}
+
+A2A_FN uint32_t a2a_data_kind(uint32_t dir)
+{
+	return dir == A2A_DIR_DISPATCH ? A2A_KIND_DISPATCH_DATA : A2A_KIND_COMBINE_DATA;
+}
+
+A2A_FN uint32_t a2a_kind_dir(uint32_t kind)
+{
+	return kind == A2A_KIND_DISPATCH_META || kind == A2A_KIND_DISPATCH_DATA ?
+		       A2A_DIR_DISPATCH :
+		       A2A_DIR_COMBINE;
+}
+
+A2A_FN int a2a_kind_is_meta(uint32_t kind)
+{
+	return kind == A2A_KIND_DISPATCH_META || kind == A2A_KIND_COMBINE_META;
+}
+
 /*
  * Receive slots: all dispatch slots, then all combine slots, each group
  * indexed by the sending rank.

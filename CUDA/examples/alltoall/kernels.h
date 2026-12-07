@@ -113,22 +113,28 @@ struct a2a_phase_result {
 };
 
 /*
- * The dispatch half of the exchange. For every peer, one kernel block of
- * A2A_BLOCK_THREADS threads sends that peer a2a_token_count() tokens and
- * receives the peer's tokens.
+ * The exchange. For every peer, one kernel block of A2A_BLOCK_THREADS threads
+ * does two things in turn.
  *
- * Sending: first one write whose payload is the token count, carried inside
- * the work request, then the tokens, A2A_TOKENS_PER_WRITE to a write, in
- * batches of at most as many writes as the device takes per doorbell.
+ * Dispatch: it sends that peer a2a_token_count() tokens and receives the
+ * peer's tokens. Combine: it works on the tokens it received and sends the
+ * results back, as many as came, and receives the results for its own.
  *
- * Receiving: arrivals are counted. The block is finished with a peer when it
- * has that peer's count and as many data writes as the count calls for, in
+ * Sending, in either direction: first one write whose payload is the token
+ * count, carried inside the work request, then the tokens,
+ * A2A_TOKENS_PER_WRITE to a write, in batches of at most as many writes as
+ * the device takes per doorbell.
+ *
+ * Receiving: arrivals are counted. A direction is finished when the block has
+ * the peer's count for it and as many data writes as the count calls for, in
  * whatever order they came.
  *
- * `results` has job->nranks elements; results[job->rank] is left zeroed.
- * Returns 0 when the kernel ran, whatever it found, and a negative errno
- * value when it could not be run.
+ * `results` has job->nranks * A2A_NUM_DIRS elements; the two for peer i are
+ * results[i * A2A_NUM_DIRS + direction], and those of job->rank are left
+ * zeroed. A combine that never started, because the dispatch failed, is left
+ * zeroed too. Returns 0 when the kernel ran, whatever it found, and a
+ * negative errno value when it could not be run.
  */
-int a2a_gpu_dispatch(const struct a2a_gpu_job *job, struct a2a_phase_result *results);
+int a2a_gpu_exchange(const struct a2a_gpu_job *job, struct a2a_phase_result *results);
 
 #endif
