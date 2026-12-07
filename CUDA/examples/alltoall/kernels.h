@@ -56,6 +56,9 @@ struct a2a_ping_result {
 	uint32_t recv_unsolicited;  /* and it consumed no posted receive */
 	uint32_t recv_imm;
 	uint32_t recv_bytes;
+	uint32_t payload_checked;  /* the kernel compared the token in its receive slot */
+	uint32_t payload_bad_bytes; /* how many of its bytes are not what the peer sends */
+	uint32_t payload_first_bad; /* offset of the first such byte */
 };
 
 /* The request id the ping gives its one work request to peer `peer`. */
@@ -65,8 +68,10 @@ struct a2a_ping_result {
  * The smallest data exchange. For every peer, one kernel block sends one token
  * (A2A_TOKEN_BYTES) to that peer with a single RDMA write with immediate data,
  * built and posted on the GPU, then waits for two completions: its own send,
- * and the write the peer sent the other way. The host does nothing while the
- * kernel runs.
+ * and the write the peer sent the other way. It then reads the token out of
+ * the slot it keeps for that peer and compares every byte with what the peer
+ * sends, which is the check that the peer computed the right address. The host
+ * does nothing while the kernel runs.
  *
  * `results` must have room for job->nranks entries; entry i describes the
  * exchange with rank i. The kernel gives up after a bounded number of polls,

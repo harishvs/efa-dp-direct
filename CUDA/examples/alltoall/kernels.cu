@@ -129,6 +129,21 @@ __global__ void ping_kernel(struct a2a_gpu_job job, struct a2a_ping_result *resu
 		res->recv_imm = efa_cuda_wc_read_imm_data(wc);
 		res->recv_bytes = efa_cuda_wc_read_byte_len(wc);
 		efa_cuda_cq_pop(recv_cq, 1);
+
+		/*
+		 * The completion says a write arrived, not where. The peer aimed
+		 * at the slot this rank keeps for it, so look there.
+		 */
+		const uint8_t *got = (const uint8_t *)job.recv_slots +
+				     a2a_recv_slot_offset(A2A_DIR_DISPATCH, peer, job.nranks);
+
+		res->payload_checked = 1;
+		for (uint32_t i = A2A_TOKEN_BYTES; i-- > 0;) {
+			if (got[i] != ping_byte(peer, job.rank, i)) {
+				res->payload_bad_bytes++;
+				res->payload_first_bad = i;
+			}
+		}
 	}
 	res->polls = polls;
 }

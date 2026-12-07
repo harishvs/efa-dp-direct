@@ -138,7 +138,7 @@ static int ping(const struct a2a_rank *r)
 
 	for (uint32_t i = 0; i < r->nranks; i++) {
 		uint32_t want_imm = pack_imm(0, i, A2A_KIND_DISPATCH_DATA);
-		bool sent, received;
+		bool sent, received, intact;
 
 		if (i == r->rank)
 			continue;
@@ -160,7 +160,21 @@ static int ping(const struct a2a_rank *r)
 		       res[i].recv_error, res[i].recv_is_write_imm, res[i].recv_unsolicited,
 		       res[i].recv_imm, want_imm, res[i].recv_bytes,
 		       (unsigned long long)res[i].polls);
-		failed += !sent + !received;
+		intact = res[i].payload_checked && res[i].payload_bad_bytes == 0;
+		if (intact)
+			printf("rank %u <- rank %u: [ ok ] all %u B of the token are in the slot "
+			       "for rank %u and match what it sends\n",
+			       r->rank, i, A2A_TOKEN_BYTES, i);
+		else if (res[i].payload_checked)
+			printf("rank %u <- rank %u: [FAIL] %u of %u B in the slot for rank %u are "
+			       "not what it sends, the first at offset %u\n",
+			       r->rank, i, res[i].payload_bad_bytes, A2A_TOKEN_BYTES, i,
+			       res[i].payload_first_bad);
+		else
+			printf("rank %u <- rank %u: [FAIL] nothing arrived, so the slot for rank "
+			       "%u was not compared\n",
+			       r->rank, i, i);
+		failed += !sent + !received + !intact;
 	}
 
 	free(res);
