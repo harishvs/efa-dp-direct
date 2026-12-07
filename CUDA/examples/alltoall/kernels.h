@@ -110,6 +110,9 @@ struct a2a_phase_result {
 	uint32_t data_writes_arrived;
 	uint32_t recv_error;        /* the device's error code for the first failed arrival */
 	uint32_t timed_out;         /* gave up after job->round_limit rounds */
+	uint32_t payload_checked;   /* the kernel compared what arrived with what was due */
+	uint32_t payload_bad_bytes; /* how many bytes differ */
+	uint32_t payload_first_bad; /* offset of the first of them in the peer's slot */
 };
 
 /*
@@ -127,7 +130,9 @@ struct a2a_phase_result {
  *
  * Receiving: arrivals are counted. A direction is finished when the block has
  * the peer's count for it and as many data writes as the count calls for, in
- * whatever order they came.
+ * whatever order they came. The block then compares every byte that arrived
+ * with what was due: the peer's tokens after the dispatch, and after the
+ * combine the result for each token this rank sent.
  *
  * `results` has job->nranks * A2A_NUM_DIRS elements; the two for peer i are
  * results[i * A2A_NUM_DIRS + direction], and those of job->rank are left

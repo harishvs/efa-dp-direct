@@ -185,7 +185,7 @@ static int ping(const struct a2a_rank *r)
 static int check_phase(const struct a2a_rank *r, uint32_t i, const char *name,
 		       const struct a2a_phase_result *p, uint32_t out, uint32_t in)
 {
-	bool sent, received;
+	bool sent, received, intact;
 
 	sent = p->writes_wanted == 1 + a2a_data_writes(out) &&
 	       p->writes_posted == p->writes_wanted && p->send_completed == p->writes_posted &&
@@ -222,7 +222,21 @@ static int check_phase(const struct a2a_rank *r, uint32_t i, const char *name,
 	if (p->timed_out)
 		printf("rank %u, %s: gave up waiting for rank %u after %llu rounds\n", r->rank,
 		       name, i, (unsigned long long)p->rounds);
-	return !sent + !received;
+
+	intact = p->payload_checked && p->payload_bad_bytes == 0;
+	if (intact)
+		printf("rank %u <- rank %u, %s: [ ok ] all %u B that arrived are what was due\n",
+		       r->rank, i, name, in * A2A_TOKEN_BYTES);
+	else if (p->payload_checked)
+		printf("rank %u <- rank %u, %s: [FAIL] %u of %u B that arrived are not what was "
+		       "due, the first at offset %u of the slot\n",
+		       r->rank, i, name, p->payload_bad_bytes,
+		       p->tokens_expected * A2A_TOKEN_BYTES, p->payload_first_bad);
+	else
+		printf("rank %u <- rank %u, %s: [FAIL] what arrived was not compared, because "
+		       "the exchange did not get that far\n",
+		       r->rank, i, name);
+	return !sent + !received + !intact;
 }
 
 /*

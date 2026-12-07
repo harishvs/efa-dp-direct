@@ -183,6 +183,9 @@ struct block_shared {
 	uint32_t error[A2A_BLOCK_THREADS];
 	uint32_t imm[A2A_BLOCK_THREADS];
 	uint64_t req_id[A2A_BLOCK_THREADS];
+	/* What each thread found wrong in its share of a slot. */
+	uint32_t bad_bytes[A2A_BLOCK_THREADS];
+	uint32_t first_bad[A2A_BLOCK_THREADS];
 };
 
 /* How many positions, counted from the front, hold a completion. */
@@ -438,6 +441,53 @@ __device__ static uint32_t run_phase(const struct a2a_gpu_job *job, struct block
 }
 
 /*
+ * Compare the `tokens` tokens in the slot this rank keeps for `peer` in
+ * direction `dir` with what was due there. Called by every thread of the
+ * block; each compares its share of the bytes and the leader adds up.
+ *
+ * What is due is known without asking the peer. In the dispatch slot: the
+ * tokens the peer makes for this rank. In the combine slot: the result of the
+ * computation for each token this rank made for the peer.
+ */
+__device__ static void check_slot(const struct a2a_gpu_job *job, struct block_shared *s,
+				  uint32_t peer, uint32_t dir, uint32_t tokens,
+				  struct a2a_phase_result *res)
+{
+	uint32_t tid = threadIdx.x;
+	const uint8_t *got = (const uint8_t *)job->recv_slots +
+			     a2a_recv_slot_offset(dir, peer, job->nranks);
+	uint32_t bytes = tokens * A2A_TOKEN_BYTES;
+	uint32_t bad = 0;
+	uint32_t first = bytes;
+
+	for (uint32_t b = tid; b < bytes; b += A2A_BLOCK_THREADS) {
+		uint32_t t = b / A2A_TOKEN_BYTES;
+		uint32_t i = b % A2A_TOKEN_BYTES;
+		uint8_t want = dir == A2A_DIR_DISPATCH ?
+				       token_byte(peer, job->rank, t, i) :
+				       expert_byte(token_byte(job->rank, peer, t, i));
+
+		if (got[b] != want) {
+			bad++;
+			first = min(first, b);
+		}
+	}
+	s->bad_bytes[tid] = bad;
+	s->first_bad[tid] = first;
+	__syncthreads();
+
+	if (tid == 0) {
+		res->payload_first_bad = bytes;
+		for (uint32_t i = 0; i < A2A_BLOCK_THREADS; i++) {
+			res->payload_bad_bytes += s->bad_bytes[i];
+			res->payload_first_bad = min(res->payload_first_bad, s->first_bad[i]);
+		}
+		res->payload_checked = 1;
+	}
+	__syncthreads();
+}
+
+/*
  * One block per peer, A2A_BLOCK_THREADS threads per block. The block owns its
  * peer's queue pair and both of its completion queues, so no other block ever
  * touches them, and the whole exchange with one peer is the business of one
@@ -473,15 +523,22 @@ __global__ void exchange_kernel(struct a2a_gpu_job job, struct a2a_phase_result 
 		const uint8_t *in = (const uint8_t *)job.recv_slots +
 				    a2a_recv_slot_offset(A2A_DIR_DISPATCH, peer, job.nranks);
 
+		const uint32_t sent = tokens;
+
 		if (tid == 0)
 			s.tokens = rx.tokens_expected[A2A_DIR_DISPATCH];
 		__syncthreads();
 		tokens = s.tokens;
 
+		check_slot(&job, &s, peer, A2A_DIR_DISPATCH, tokens, &res[A2A_DIR_DISPATCH]);
+
 		for (uint32_t b = tid; b < tokens * A2A_TOKEN_BYTES; b += A2A_BLOCK_THREADS)
 			out[b] = expert_byte(in[b]);
 
-		run_phase(&job, &s, peer, A2A_DIR_COMBINE, tokens, &rx, &res[A2A_DIR_COMBINE]);
+		/* What comes back is one result for each token this rank sent. */
+		if (run_phase(&job, &s, peer, A2A_DIR_COMBINE, tokens, &rx,
+			      &res[A2A_DIR_COMBINE]) == 0)
+			check_slot(&job, &s, peer, A2A_DIR_COMBINE, sent, &res[A2A_DIR_COMBINE]);
 	}
 
 	if (tid == 0) {
