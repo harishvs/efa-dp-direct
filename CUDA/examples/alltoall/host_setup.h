@@ -4,7 +4,9 @@
 #ifndef EFA_ALLTOALL_HOST_SETUP_H
 #define EFA_ALLTOALL_HOST_SETUP_H
 
+#include <stdbool.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #include <infiniband/efadv.h>
 #include <infiniband/verbs.h>
@@ -38,5 +40,55 @@ void a2a_device_close(struct a2a_device *dev);
  * per check to `out` and returns the number of checks that failed.
  */
 int a2a_device_check_caps(const struct a2a_device *dev, FILE *out);
+
+/*
+ * Make one GPU usable from this thread. Everything below that touches GPU
+ * memory needs it. The GPU's primary context is used, which is the context
+ * the CUDA runtime also uses, so kernels launched later see the same memory.
+ */
+int a2a_gpu_init(int gpu_index);
+void a2a_gpu_fini(void);
+
+/*
+ * A block of GPU memory that the EFA device can also reach. `dmabuf_fd` is a
+ * DMA-BUF descriptor for the whole block, which is how the kernel is told
+ * about GPU memory when a queue or a memory region is placed in it.
+ */
+struct a2a_gpu_buf {
+	uint64_t addr;  /* device address, usable in a kernel */
+	uint64_t bytes; /* rounded up to the GPU's allocation granularity */
+	int dmabuf_fd;
+};
+
+/* Allocates zeroed GPU memory. Returns 0 or a negative errno value. */
+int a2a_gpu_buf_alloc(struct a2a_gpu_buf *buf, uint64_t bytes);
+void a2a_gpu_buf_free(struct a2a_gpu_buf *buf);
+
+/*
+ * A completion queue and where its ring lives. The GPU polls the ring
+ * directly, so the host never reads it.
+ */
+struct a2a_cq {
+	struct ibv_cq_ex *cq;
+	struct a2a_gpu_buf mem; /* backs the ring when in_gpu_memory is set */
+	uint8_t *buffer;        /* the ring: a device address or a host pointer */
+	uint32_t num_entries;
+	uint32_t entry_size;
+	bool in_gpu_memory;
+};
+
+/*
+ * Create a completion queue with room for `depth` entries (a power of two).
+ *
+ * With `in_gpu_memory` the ring is placed in GPU memory allocated here, which
+ * needs a device that reports EFADV_DEVICE_ATTR_CAPS_CQ_WITH_EXT_MEM_DMABUF.
+ * Without it the device driver allocates the ring in host memory and `buffer`
+ * is the host pointer to it.
+ *
+ * Returns 0 or a negative errno value.
+ */
+int a2a_cq_create(const struct a2a_device *dev, struct a2a_cq *cq, uint32_t depth,
+		  bool in_gpu_memory);
+void a2a_cq_destroy(struct a2a_cq *cq);
 
 #endif

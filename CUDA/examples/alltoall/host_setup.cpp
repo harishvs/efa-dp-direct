@@ -5,6 +5,10 @@
 #include <cstdio>
 #include <cstring>
 
+#include <unistd.h>
+
+#include <cuda.h>
+
 #include "host_setup.h"
 
 /*
@@ -116,4 +120,215 @@ int a2a_device_check_caps(const struct a2a_device *dev, FILE *out)
 			"write-with-immediate delivered without a posted receive",
 			"The example never posts receives, so arriving writes would be dropped.");
 	return failed;
+}
+
+static CUdevice gpu_device;
+static CUcontext gpu_context;
+
+static const char *cu_name(CUresult res)
+{
+	const char *name = NULL;
+
+	cuGetErrorName(res, &name);
+	return name ? name : "unknown CUDA error";
+}
+
+int a2a_gpu_init(int gpu_index)
+{
+	CUresult res;
+
+	res = cuInit(0);
+	if (res == CUDA_SUCCESS)
+		res = cuDeviceGet(&gpu_device, gpu_index);
+	if (res == CUDA_SUCCESS)
+		res = cuDevicePrimaryCtxRetain(&gpu_context, gpu_device);
+	if (res != CUDA_SUCCESS) {
+		fprintf(stderr, "cannot use GPU %d: %s\n", gpu_index, cu_name(res));
+		gpu_context = NULL;
+		return -ENODEV;
+	}
+
+	res = cuCtxSetCurrent(gpu_context);
+	if (res != CUDA_SUCCESS) {
+		fprintf(stderr, "cannot use GPU %d: %s\n", gpu_index, cu_name(res));
+		a2a_gpu_fini();
+		return -ENODEV;
+	}
+	return 0;
+}
+
+void a2a_gpu_fini(void)
+{
+	if (gpu_context) {
+		cuCtxSetCurrent(NULL);
+		cuDevicePrimaryCtxRelease(gpu_device);
+	}
+	gpu_context = NULL;
+}
+
+/*
+ * cuMemAlloc memory cannot be exported as a DMA-BUF, so this uses the
+ * virtual memory management calls instead: create physical memory, reserve an
+ * address range, map one onto the other, then export the range.
+ */
+int a2a_gpu_buf_alloc(struct a2a_gpu_buf *buf, uint64_t bytes)
+{
+	CUmemAllocationProp prop = {};
+	CUmemAccessDesc access = {};
+	CUmemGenericAllocationHandle handle;
+	CUdeviceptr addr = 0;
+	size_t granularity = 0;
+	const char *step;
+	CUresult res;
+	int rdma_capable = 0;
+	int fd = -1;
+
+	memset(buf, 0, sizeof(*buf));
+	buf->dmabuf_fd = -1;
+
+	prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+	prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+	prop.location.id = gpu_device;
+	cuDeviceGetAttribute(&rdma_capable,
+			     CU_DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED, gpu_device);
+	if (rdma_capable)
+		prop.allocFlags.gpuDirectRDMACapable = 1;
+
+	step = "cuMemGetAllocationGranularity";
+	res = cuMemGetAllocationGranularity(&granularity, &prop, CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+	if (res != CUDA_SUCCESS)
+		goto err;
+	bytes = (bytes + granularity - 1) / granularity * granularity;
+
+	step = "cuMemCreate";
+	res = cuMemCreate(&handle, bytes, &prop, 0);
+	if (res != CUDA_SUCCESS)
+		goto err;
+
+	step = "cuMemAddressReserve";
+	res = cuMemAddressReserve(&addr, bytes, granularity, 0, 0);
+	if (res != CUDA_SUCCESS) {
+		cuMemRelease(handle);
+		goto err;
+	}
+
+	step = "cuMemMap";
+	res = cuMemMap(addr, bytes, 0, handle, 0);
+	/* The mapping keeps the memory alive, so the handle is not needed again. */
+	cuMemRelease(handle);
+	if (res != CUDA_SUCCESS) {
+		cuMemAddressFree(addr, bytes);
+		goto err;
+	}
+
+	access.location = prop.location;
+	access.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
+	step = "cuMemSetAccess";
+	res = cuMemSetAccess(addr, bytes, &access, 1);
+	if (res == CUDA_SUCCESS) {
+		step = "cuMemsetD8";
+		res = cuMemsetD8(addr, 0, bytes);
+	}
+	if (res == CUDA_SUCCESS) {
+		step = "cuMemGetHandleForAddressRange (DMA-BUF export)";
+		res = cuMemGetHandleForAddressRange(&fd, addr, bytes,
+						    CU_MEM_RANGE_HANDLE_TYPE_DMA_BUF_FD, 0);
+	}
+	if (res != CUDA_SUCCESS) {
+		cuMemUnmap(addr, bytes);
+		cuMemAddressFree(addr, bytes);
+		goto err;
+	}
+
+	buf->addr = addr;
+	buf->bytes = bytes;
+	buf->dmabuf_fd = fd;
+	return 0;
+
+err:
+	fprintf(stderr, "GPU memory allocation failed at %s: %s\n", step, cu_name(res));
+	return res == CUDA_ERROR_OUT_OF_MEMORY ? -ENOMEM : -EIO;
+}
+
+void a2a_gpu_buf_free(struct a2a_gpu_buf *buf)
+{
+	if (buf->dmabuf_fd >= 0)
+		close(buf->dmabuf_fd);
+	if (buf->addr) {
+		cuMemUnmap(buf->addr, buf->bytes);
+		cuMemAddressFree(buf->addr, buf->bytes);
+	}
+	memset(buf, 0, sizeof(*buf));
+	buf->dmabuf_fd = -1;
+}
+
+int a2a_cq_create(const struct a2a_device *dev, struct a2a_cq *cq, uint32_t depth,
+		  bool in_gpu_memory)
+{
+	struct ibv_cq_init_attr_ex attr = {};
+	struct efadv_cq_init_attr efa_attr = {};
+	struct efadv_cq_attr where = {};
+	int ret;
+
+	memset(cq, 0, sizeof(*cq));
+	cq->mem.dmabuf_fd = -1;
+
+	attr.cqe = depth;
+	attr.wc_flags = IBV_WC_STANDARD_FLAGS;
+
+	if (in_gpu_memory) {
+		/*
+		 * The device reports the entry size only after the queue exists, so
+		 * size the ring for the largest entry. The allocation is rounded up
+		 * to the GPU's granularity anyway, which is far larger than this.
+		 */
+		ret = a2a_gpu_buf_alloc(&cq->mem, (uint64_t)depth * 64);
+		if (ret != 0)
+			return ret;
+
+		/*
+		 * `buffer` is the pointer the host library would poll through. The
+		 * host never polls this queue, and GPU memory is not readable from
+		 * the host, so it is left NULL.
+		 */
+		efa_attr.flags = EFADV_CQ_INIT_FLAGS_EXT_MEM_DMABUF;
+		efa_attr.ext_mem_dmabuf.buffer = NULL;
+		efa_attr.ext_mem_dmabuf.length = cq->mem.bytes;
+		efa_attr.ext_mem_dmabuf.offset = 0;
+		efa_attr.ext_mem_dmabuf.fd = cq->mem.dmabuf_fd;
+	}
+
+	cq->cq = efadv_create_cq(dev->ctx, &attr, &efa_attr, sizeof(efa_attr));
+	if (!cq->cq) {
+		ret = -errno;
+		fprintf(stderr, "%s: cannot create a completion queue in %s memory: %s\n", dev->name,
+			in_gpu_memory ? "GPU" : "host", strerror(-ret));
+		a2a_cq_destroy(cq);
+		return ret;
+	}
+
+	ret = efadv_query_cq(ibv_cq_ex_to_cq(cq->cq), &where, sizeof(where));
+	if (ret != 0) {
+		fprintf(stderr, "%s: cannot query the completion queue: %s\n", dev->name,
+			strerror(ret));
+		a2a_cq_destroy(cq);
+		return -ret;
+	}
+
+	cq->in_gpu_memory = in_gpu_memory;
+	cq->buffer = in_gpu_memory ? (uint8_t *)(uintptr_t)cq->mem.addr : where.buffer;
+	cq->num_entries = where.num_entries;
+	cq->entry_size = where.entry_size;
+	return 0;
+}
+
+void a2a_cq_destroy(struct a2a_cq *cq)
+{
+	/* The queue goes first: until then the device may still write to the ring. */
+	if (cq->cq)
+		ibv_destroy_cq(ibv_cq_ex_to_cq(cq->cq));
+	if (cq->mem.addr)
+		a2a_gpu_buf_free(&cq->mem);
+	memset(cq, 0, sizeof(*cq));
+	cq->mem.dmabuf_fd = -1;
 }

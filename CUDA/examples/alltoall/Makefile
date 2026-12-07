@@ -20,14 +20,20 @@ TESTS = $(BUILDDIR)/common_test $(BUILDDIR)/bootstrap_test
 # where that header exists, so the tests above still build everywhere else.
 HAVE_EFADV := $(shell echo '\#include <infiniband/efadv.h>' | $(CXX) -E -x c++ - >/dev/null 2>&1 && echo yes)
 
-ifeq ($(HAVE_EFADV),yes)
+# It also places queues in GPU memory, which needs the CUDA driver header and
+# library. Neither nvcc nor the CUDA runtime is involved yet.
+CUDA_HOME ?= /usr/local/cuda
+HAVE_CUDA := $(shell test -f $(CUDA_HOME)/include/cuda.h && echo yes)
+
+ifeq ($(HAVE_EFADV)$(HAVE_CUDA),yesyes)
 HOST_PROGS = $(BUILDDIR)/capcheck
 endif
 
 all: $(TESTS) $(HOST_PROGS)
 
 $(BUILDDIR)/capcheck: capcheck.cpp host_setup.cpp host_setup.h | $(BUILDDIR)
-	$(CXX) $(CXXFLAGS) $(INCLUDES) capcheck.cpp host_setup.cpp -o $@ -libverbs -lefa
+	$(CXX) $(CXXFLAGS) $(INCLUDES) -I$(CUDA_HOME)/include capcheck.cpp host_setup.cpp -o $@ \
+		-libverbs -lefa -lcuda
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
