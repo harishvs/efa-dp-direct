@@ -108,6 +108,7 @@ struct a2a_phase_result {
 	uint32_t count_arrived;     /* the peer's count has arrived */
 	uint32_t tokens_expected;   /* what it said; meaningful once count_arrived is set */
 	uint32_t data_writes_arrived;
+	uint32_t data_before_count; /* of those, how many were counted before the count came */
 	uint32_t recv_error;        /* the device's error code for the first failed arrival */
 	uint32_t timed_out;         /* gave up after job->round_limit rounds */
 	uint32_t payload_checked;   /* the kernel compared what arrived with what was due */
@@ -133,6 +134,12 @@ struct a2a_phase_result {
  * whatever order they came. The block then compares every byte that arrived
  * with what was due: the peer's tokens after the dispatch, and after the
  * combine the result for each token this rank sent.
+ *
+ * With job->scramble set, the block goes out of its way to do things out of
+ * order: it posts the writes of a direction starting from the middle, so the
+ * count is neither first nor last, and it processes each group of arrivals
+ * back to front. The outcome must be the same. This shows that nothing
+ * depends on order; it does not make the network reorder anything.
  *
  * `results` has job->nranks * A2A_NUM_DIRS elements; the two for peer i are
  * results[i * A2A_NUM_DIRS + direction], and those of job->rank are left

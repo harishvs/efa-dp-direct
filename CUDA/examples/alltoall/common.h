@@ -294,6 +294,7 @@ struct a2a_gpu_job {
 	uint32_t send_buf_lkey;
 	uint64_t poll_limit;  /* the ping gives up waiting after this many polls */
 	uint64_t round_limit; /* the exchange gives up after this many rounds of its loop */
+	uint32_t scramble;    /* nonzero: post and process out of order on purpose */
 };
 
 #endif

@@ -255,6 +255,7 @@ struct arrivals {
 	uint32_t count_arrived[A2A_NUM_DIRS];
 	uint32_t tokens_expected[A2A_NUM_DIRS];
 	uint32_t data_writes[A2A_NUM_DIRS];
+	uint32_t data_before_count[A2A_NUM_DIRS];
 	uint32_t error; /* the device's error code for the first failed arrival */
 };
 
@@ -287,7 +288,15 @@ __device__ static uint32_t run_phase(const struct a2a_gpu_job *job, struct block
 	const uint32_t max_batch = min(qp->sq.wq.max_batch, (uint32_t)A2A_BLOCK_THREADS);
 	void *wc;
 
-	res->writes_wanted = 1 + a2a_data_writes(tokens);
+	const uint32_t wanted = 1 + a2a_data_writes(tokens);
+	/*
+	 * The writes of a direction may be posted in any order. Normally that
+	 * is count first. Scrambled, it starts from the middle, at a place
+	 * that depends on the rank, and wraps round.
+	 */
+	const uint32_t first_write = job->scramble ? (wanted / 2 + job->rank) % wanted : 0;
+
+	res->writes_wanted = wanted;
 	if (leader) {
 		s->done = 0;
 		s->failed = 0;
@@ -320,8 +329,9 @@ __device__ static uint32_t run_phase(const struct a2a_gpu_job *job, struct block
 
 		/* Fill. Thread i builds one write and places it at index i of the batch. */
 		if (tid < s->batch) {
-			if (build_write(job, qp, route, peer, dir, s->first + tid, tokens,
-					(uint8_t *)wr) != 0 ||
+			uint32_t w = (first_write + s->first + tid) % wanted;
+
+			if (build_write(job, qp, route, peer, dir, w, tokens, (uint8_t *)wr) != 0 ||
 			    efa_cuda_sq_batch_place_wr(qp, tid, wr) != 0)
 				s->place_error = 1; /* any thread may set it; none clears it */
 		}
@@ -392,7 +402,8 @@ __device__ static uint32_t run_phase(const struct a2a_gpu_job *job, struct block
 			 * asked of an arrival are which direction it belongs to
 			 * and which of the two it is.
 			 */
-			for (uint32_t i = 0; i < n; i++) {
+			for (uint32_t k = 0; k < n; k++) {
+				uint32_t i = job->scramble ? n - 1 - k : k;
 				uint32_t kind = imm_kind(s->imm[i]);
 				uint32_t d = a2a_kind_dir(kind);
 
@@ -407,6 +418,7 @@ __device__ static uint32_t run_phase(const struct a2a_gpu_job *job, struct block
 					rx->count_arrived[d] = 1;
 				} else {
 					rx->data_writes[d]++;
+					rx->data_before_count[d] += !rx->count_arrived[d];
 				}
 			}
 			if (n > 0)
@@ -435,6 +447,7 @@ __device__ static uint32_t run_phase(const struct a2a_gpu_job *job, struct block
 		res->count_arrived = rx->count_arrived[dir];
 		res->tokens_expected = rx->tokens_expected[dir];
 		res->data_writes_arrived = rx->data_writes[dir];
+		res->data_before_count = rx->data_before_count[dir];
 		res->recv_error = rx->error;
 	}
 	return s->failed;

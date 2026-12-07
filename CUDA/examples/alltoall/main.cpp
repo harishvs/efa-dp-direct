@@ -6,7 +6,10 @@
  * first or last, each with the same rank count and the address of rank 0:
  *
  *   alltoall -r <rank> -n <ranks> [-H <rank-0-host>] [-p <port>]
- *            [-d <efa-device>] [-g <gpu-index>]
+ *            [-d <efa-device>] [-g <gpu-index>] [-s]
+ *
+ * -s makes every rank post its writes and process its arrivals out of order
+ * on purpose. The result must not change.
  *
  * Ranks may run on different machines or share one.
  */
@@ -208,10 +211,10 @@ static int check_phase(const struct a2a_rank *r, uint32_t i, const char *name,
 
 	if (p->count_arrived)
 		printf("rank %u <- rank %u, %s: [%s] count arrived and says %u tokens (want %u); "
-		       "%u of %u data writes arrived; %llu rounds\n",
+		       "%u of %u data writes arrived, %u of them before the count; %llu rounds\n",
 		       r->rank, i, name, received ? " ok " : "FAIL", p->tokens_expected, in,
 		       p->data_writes_arrived, a2a_data_writes(p->tokens_expected),
-		       (unsigned long long)p->rounds);
+		       p->data_before_count, (unsigned long long)p->rounds);
 	else
 		printf("rank %u <- rank %u, %s: [FAIL] the count never arrived; %u data writes "
 		       "did; %llu rounds\n",
@@ -282,13 +285,14 @@ int main(int argc, char **argv)
 	long nranks = -1;
 	long port = 18515;
 	int gpu_index = 0;
+	bool scramble = false;
 	int opt;
 	int failed;
 
 	/* Line-buffered, so what was printed survives the process being killed. */
 	setvbuf(stdout, NULL, _IOLBF, 0);
 
-	while ((opt = getopt(argc, argv, "r:n:H:p:d:g:")) != -1) {
+	while ((opt = getopt(argc, argv, "r:n:H:p:d:g:s")) != -1) {
 		switch (opt) {
 		case 'r':
 			rank = atol(optarg);
@@ -308,6 +312,9 @@ int main(int argc, char **argv)
 		case 'g':
 			gpu_index = atoi(optarg);
 			break;
+		case 's':
+			scramble = true;
+			break;
 		default:
 			rank = -1;
 			nranks = -1;
@@ -317,7 +324,7 @@ int main(int argc, char **argv)
 	if (rank < 0 || nranks < 0 || port < 1 || port > 65535) {
 		fprintf(stderr,
 			"usage: %s -r <rank> -n <ranks> [-H <rank-0-host>] [-p <port>] "
-			"[-d <efa-device>] [-g <gpu-index>]\n",
+			"[-d <efa-device>] [-g <gpu-index>] [-s]\n",
 			argv[0]);
 		return 2;
 	}
@@ -328,7 +335,11 @@ int main(int argc, char **argv)
 		return 1;
 	}
 
+	r.job.scramble = scramble;
 	print_setup(&r);
+	if (scramble)
+		printf("rank %ld: posting writes and processing arrivals out of order on purpose\n",
+		       rank);
 
 	failed = check_on_gpu(&r);
 	if (failed == 0)
