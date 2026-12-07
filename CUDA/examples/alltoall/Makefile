@@ -36,6 +36,12 @@ endif
 endif
 
 all: $(TESTS) $(HOST_PROGS)
+ifneq ($(HAVE_EFADV)$(HAVE_CUDA),yesyes)
+	@echo "alltoall: built the unit tests only; capcheck and alltoall need" \
+	      "<infiniband/efadv.h> and a CUDA toolkit under $(CUDA_HOME)"
+else ifeq ($(NVCC),)
+	@echo "alltoall: built capcheck only; alltoall also needs nvcc"
+endif
 
 HOST_SETUP = host_setup.cpp bootstrap.cpp
 HOST_SETUP_DEPS = $(HOST_SETUP) host_setup.h bootstrap.h common.h
