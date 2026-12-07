@@ -766,6 +766,48 @@ static int gpu_queues_create(struct a2a_rank *r)
 	return ret;
 }
 
+/*
+ * Put together what the kernels are handed: where the queue descriptions and
+ * this rank's buffers are, and how to reach each peer.
+ */
+static int gpu_job_create(struct a2a_rank *r)
+{
+	struct a2a_route *routes;
+	int ret;
+
+	routes = (struct a2a_route *)calloc(r->nranks, sizeof(*routes));
+	if (!routes)
+		return -ENOMEM;
+
+	for (uint32_t i = 0; i < r->nranks; i++) {
+		const struct peer_info *info = &r->info[i];
+
+		if (i == r->rank)
+			continue;
+		routes[i].recv_slots_addr = info->recv_slots_addr;
+		routes[i].recv_meta_addr = info->recv_meta_addr;
+		routes[i].recv_slots_rkey = info->recv_slots_rkey;
+		routes[i].recv_meta_rkey = info->recv_meta_rkey;
+		/* The queue pair that peer i dedicated to this rank, and peer i's qkey. */
+		routes[i].qp_num = info->qp_num[r->rank];
+		routes[i].qkey = info->qkey;
+		routes[i].ah_num = r->peer[i].ah_num;
+	}
+
+	r->job.rank = r->rank;
+	r->job.nranks = r->nranks;
+	r->job.queues = r->gpu;
+	r->job.send_buf = r->bufs.send_buf.mem.addr;
+	r->job.recv_slots = r->bufs.recv_slots.mem.addr;
+	r->job.recv_meta = r->bufs.recv_meta.mem.addr;
+	r->job.send_buf_lkey = r->bufs.send_buf.mr->lkey;
+	r->job.poll_limit = A2A_POLL_LIMIT;
+	ret = upload(routes, r->nranks * sizeof(*routes), &r->job.routes);
+
+	free(routes);
+	return ret;
+}
+
 /* This rank's record for the startup exchange: how every other rank reaches it. */
 static void fill_my_info(const struct a2a_rank *r, struct peer_info *mine)
 {
@@ -846,6 +888,8 @@ int a2a_rank_setup(struct a2a_rank *r, uint32_t rank, uint32_t nranks, const cha
 	}
 	if (ret == 0)
 		ret = gpu_queues_create(r);
+	if (ret == 0)
+		ret = gpu_job_create(r);
 	if (ret != 0)
 		goto err;
 	return 0;
@@ -864,8 +908,11 @@ void a2a_rank_teardown(struct a2a_rank *r)
 		a2a_qp_unmap_from_gpu(&r->peer[i].qp);
 
 	/* 2. The queue descriptions the kernels used, and the library that wrote them. */
-	if (r->gpu_ready)
+	if (r->gpu_ready) {
+		if (r->job.routes)
+			cuMemFree(r->job.routes);
 		gpu_queues_free(&r->gpu);
+	}
 	if (r->dp)
 		efa_cuda_host_context_destroy(r->dp);
 

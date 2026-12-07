@@ -44,4 +44,37 @@ struct a2a_queue_geometry {
 int a2a_gpu_check_queues(const struct a2a_gpu_queues *queues, uint32_t rank, uint32_t nranks,
 			 struct a2a_queue_geometry *geometry);
 
+/* How one exchange with one peer went, as the kernel saw it. */
+struct a2a_ping_result {
+	uint64_t send_req_id;      /* the request id read from the send completion */
+	uint64_t polls;            /* how many times the kernel looked at a completion queue */
+	uint32_t send_completed;
+	uint32_t send_error;       /* the device's error code for the send; 0 is success */
+	uint32_t recv_completed;
+	uint32_t recv_error;
+	uint32_t recv_is_write_imm; /* the completion is an arriving write with immediate data */
+	uint32_t recv_unsolicited;  /* and it consumed no posted receive */
+	uint32_t recv_imm;
+	uint32_t recv_bytes;
+};
+
+/* The request id the ping gives its one work request to peer `peer`. */
+#define A2A_PING_REQ_ID(peer) (UINT64_C(0xa2a0000000000000) | (peer))
+
+/*
+ * The smallest data exchange. For every peer, one kernel block sends one token
+ * (A2A_TOKEN_BYTES) to that peer with a single RDMA write with immediate data,
+ * built and posted on the GPU, then waits for two completions: its own send,
+ * and the write the peer sent the other way. The host does nothing while the
+ * kernel runs.
+ *
+ * `results` must have room for job->nranks entries; entry i describes the
+ * exchange with rank i. The kernel gives up after a bounded number of polls,
+ * so a peer that never sends shows up as recv_completed == 0, not as a hang.
+ *
+ * Returns 0 when the kernel ran, whatever it found, and a negative errno
+ * value when it could not be run.
+ */
+int a2a_gpu_ping(const struct a2a_gpu_job *job, struct a2a_ping_result *results);
+
 #endif

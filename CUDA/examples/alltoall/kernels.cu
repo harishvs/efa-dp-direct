@@ -41,6 +41,98 @@ __global__ void check_queues_kernel(efa_cuda_qp *qps, efa_cuda_cq *send_cqs, efa
 	report[peer].geometry.recv_cq_entry_bytes = recv_cqs[peer].entry_size;
 }
 
+/*
+ * Byte `i` of the token that rank `src` sends to rank `dst`. Both ends compute
+ * it, so the receiver can tell a correct payload from a misplaced one.
+ */
+__host__ __device__ static inline uint8_t ping_byte(uint32_t src, uint32_t dst, uint32_t i)
+{
+	return (uint8_t)(src * 31 + dst * 17 + i * 7 + 1);
+}
+
+/*
+ * Look at the front of a completion queue until something is there, or give
+ * up. A kernel cannot read a clock, so the wait is bounded by counting polls.
+ */
+__device__ static void *wait_for_completion(efa_cuda_cq *cq, uint64_t *polls, uint64_t limit)
+{
+	void *wc = NULL;
+
+	while (!wc && *polls < limit) {
+		wc = efa_cuda_cq_poll(cq, 0);
+		(*polls)++;
+	}
+	return wc;
+}
+
+/*
+ * One block per peer, one thread per block. Everything a queue requires to be
+ * done by one thread at a time is, because each block owns its peer's queue
+ * pair and both of its completion queues.
+ */
+__global__ void ping_kernel(struct a2a_gpu_job job, struct a2a_ping_result *results)
+{
+	uint32_t peer = blockIdx.x;
+	efa_cuda_qp *qp = &((efa_cuda_qp *)job.queues.qps)[peer];
+	efa_cuda_cq *send_cq = &((efa_cuda_cq *)job.queues.send_cqs)[peer];
+	efa_cuda_cq *recv_cq = &((efa_cuda_cq *)job.queues.recv_cqs)[peer];
+	const struct a2a_route *route = &((const struct a2a_route *)job.routes)[peer];
+	struct a2a_ping_result *res = &results[peer];
+	uint8_t *token = (uint8_t *)job.send_buf + a2a_send_slot_offset(peer);
+	/* Room for the larger of the two send entry sizes, aligned for 8-byte copies. */
+	uint64_t wr[sizeof(struct efa_io_tx_wqe_128) / sizeof(uint64_t)];
+	uint64_t polls = 0;
+	void *wc;
+
+	if (peer == job.rank)
+		return;
+
+	for (uint32_t i = 0; i < A2A_TOKEN_BYTES; i++)
+		token[i] = ping_byte(job.rank, peer, i);
+
+	/*
+	 * Build: an RDMA write from this rank's send slot for the peer to the
+	 * slot the peer keeps for this rank. The address is plain arithmetic on
+	 * what the peer published at startup; nothing is asked of the peer.
+	 */
+	EfaCudaWrBuilder builder(&qp->sq.wr_ctx, (uint8_t *)wr);
+
+	builder.init_rdma_write_imm(A2A_PING_REQ_ID(peer), route->recv_slots_rkey,
+				    route->recv_slots_addr +
+					    a2a_recv_slot_offset(A2A_DIR_DISPATCH, job.rank, job.nranks),
+				    pack_imm(0, job.rank, A2A_KIND_DISPATCH_DATA));
+	builder.set_sge(job.send_buf_lkey, (uint64_t)token, A2A_TOKEN_BYTES);
+	builder.set_remote(route->ah_num, route->qp_num, route->qkey);
+
+	/* Place it in the send ring, then ring the doorbell. */
+	efa_cuda_start_sq_batch(qp, 1);
+	efa_cuda_sq_batch_place_wr(qp, 0, wr);
+	efa_cuda_flush_sq_wrs(qp);
+
+	/* Poll for the send's completion and retire it. */
+	wc = wait_for_completion(send_cq, &polls, job.poll_limit);
+	if (wc) {
+		res->send_completed = 1;
+		res->send_error = efa_cuda_wc_read_vendor_err(wc);
+		res->send_req_id = efa_cuda_wc_read_req_id(wc);
+		efa_cuda_cq_pop(send_cq, 1);
+	}
+
+	/* Poll for the write the peer sent the other way. */
+	wc = wait_for_completion(recv_cq, &polls, 2 * job.poll_limit);
+	if (wc) {
+		res->recv_completed = 1;
+		res->recv_error = efa_cuda_wc_read_vendor_err(wc);
+		res->recv_is_write_imm =
+			efa_cuda_wc_read_opcode(wc) == EFA_CUDA_WC_RECV_RDMA_WITH_IMM;
+		res->recv_unsolicited = efa_cuda_wc_is_unsolicited(wc);
+		res->recv_imm = efa_cuda_wc_read_imm_data(wc);
+		res->recv_bytes = efa_cuda_wc_read_byte_len(wc);
+		efa_cuda_cq_pop(recv_cq, 1);
+	}
+	res->polls = polls;
+}
+
 static int cuda_failed(cudaError_t err, const char *what)
 {
 	if (err == cudaSuccess)
@@ -109,5 +201,30 @@ out:
 	if (report_gpu)
 		cudaFree(report_gpu);
 	free(report);
+	return ret;
+}
+
+int a2a_gpu_ping(const struct a2a_gpu_job *job, struct a2a_ping_result *results)
+{
+	struct a2a_ping_result *results_gpu = NULL;
+	size_t bytes = job->nranks * sizeof(*results);
+	int ret = 0;
+
+	if (cuda_failed(cudaMalloc(&results_gpu, bytes), "allocating the results") ||
+	    cuda_failed(cudaMemset(results_gpu, 0, bytes), "clearing the results")) {
+		ret = -EIO;
+		goto out;
+	}
+
+	ping_kernel<<<job->nranks, 1>>>(*job, results_gpu);
+	if (cuda_failed(cudaGetLastError(), "launching the ping") ||
+	    cuda_failed(cudaDeviceSynchronize(), "the ping") ||
+	    cuda_failed(cudaMemcpy(results, results_gpu, bytes, cudaMemcpyDeviceToHost),
+			"reading the results"))
+		ret = -EIO;
+
+out:
+	if (results_gpu)
+		cudaFree(results_gpu);
 	return ret;
 }

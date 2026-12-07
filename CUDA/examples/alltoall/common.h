@@ -228,4 +228,32 @@ struct a2a_gpu_queues {
 	uint32_t cq_bytes; /* size of one completion queue structure */
 };
 
+/*
+ * How this rank reaches one peer: everything a work request built on the GPU
+ * has to name. The first four members come from the peer's peer_info; the
+ * address handle number is this rank's own and is never sent anywhere.
+ */
+struct a2a_route {
+	uint64_t recv_slots_addr;
+	uint64_t recv_meta_addr;
+	uint32_t recv_slots_rkey;
+	uint32_t recv_meta_rkey;
+	uint32_t qp_num;
+	uint32_t qkey;
+	uint16_t ah_num;
+};
+
+/* What every kernel of one rank is handed. All addresses are GPU addresses. */
+struct a2a_gpu_job {
+	uint32_t rank;
+	uint32_t nranks;
+	struct a2a_gpu_queues queues;
+	uint64_t routes;      /* nranks struct a2a_route, indexed by peer rank */
+	uint64_t send_buf;    /* this rank's send buffer */
+	uint64_t recv_slots;  /* this rank's receive slots */
+	uint64_t recv_meta;   /* this rank's receive counts */
+	uint32_t send_buf_lkey;
+	uint64_t poll_limit;  /* a kernel gives up waiting after this many polls */
+};
+
 #endif

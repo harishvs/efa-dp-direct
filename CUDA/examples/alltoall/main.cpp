@@ -119,6 +119,54 @@ static int check_on_gpu(const struct a2a_rank *r)
 	return unusable + mismatched;
 }
 
+/*
+ * One token each way with every peer, sent and received by the GPU. Returns
+ * the number of failed checks.
+ */
+static int ping(const struct a2a_rank *r)
+{
+	struct a2a_ping_result *res;
+	int failed = 0;
+
+	res = (struct a2a_ping_result *)calloc(r->nranks, sizeof(*res));
+	if (!res)
+		return 1;
+	if (a2a_gpu_ping(&r->job, res) != 0) {
+		free(res);
+		return 1;
+	}
+
+	for (uint32_t i = 0; i < r->nranks; i++) {
+		uint32_t want_imm = pack_imm(0, i, A2A_KIND_DISPATCH_DATA);
+		bool sent, received;
+
+		if (i == r->rank)
+			continue;
+
+		sent = res[i].send_completed && res[i].send_error == 0 &&
+		       res[i].send_req_id == A2A_PING_REQ_ID(i);
+		received = res[i].recv_completed && res[i].recv_error == 0 &&
+			   res[i].recv_is_write_imm && res[i].recv_unsolicited &&
+			   res[i].recv_imm == want_imm;
+
+		printf("rank %u -> rank %u: [%s] send completed: seen %u, error %u, "
+		       "request id %#llx\n",
+		       r->rank, i, sent ? " ok " : "FAIL", res[i].send_completed, res[i].send_error,
+		       (unsigned long long)res[i].send_req_id);
+		printf("rank %u <- rank %u: [%s] write arrived: seen %u, error %u, write-with-"
+		       "immediate %u, without a posted receive %u, immediate %#x (want %#x), "
+		       "%u B reported; %llu polls\n",
+		       r->rank, i, received ? " ok " : "FAIL", res[i].recv_completed,
+		       res[i].recv_error, res[i].recv_is_write_imm, res[i].recv_unsolicited,
+		       res[i].recv_imm, want_imm, res[i].recv_bytes,
+		       (unsigned long long)res[i].polls);
+		failed += !sent + !received;
+	}
+
+	free(res);
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	const char *root_host = "127.0.0.1";
@@ -130,6 +178,9 @@ int main(int argc, char **argv)
 	int gpu_index = 0;
 	int opt;
 	int failed;
+
+	/* Line-buffered, so what was printed survives the process being killed. */
+	setvbuf(stdout, NULL, _IOLBF, 0);
 
 	while ((opt = getopt(argc, argv, "r:n:H:p:d:g:")) != -1) {
 		switch (opt) {
@@ -174,6 +225,8 @@ int main(int argc, char **argv)
 	print_setup(&r);
 
 	failed = check_on_gpu(&r);
+	if (failed == 0)
+		failed = ping(&r);
 
 	a2a_rank_teardown(&r);
 	printf("rank %ld: %s\n", rank, failed ? "FAIL" : "PASS");

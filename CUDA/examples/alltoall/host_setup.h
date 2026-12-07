@@ -178,6 +178,12 @@ void a2a_buffers_destroy(struct a2a_buffers *bufs);
  */
 struct efa_cuda_host_context *a2a_dp_open(int major, int minor, int subminor);
 
+/*
+ * How long a kernel waits for a completion, counted in polls because a kernel
+ * has no clock. The device answers in microseconds; this many polls is seconds.
+ */
+#define A2A_POLL_LIMIT (UINT64_C(1) << 28)
+
 #define A2A_SQ_DEPTH 1024
 #define A2A_CQ_DEPTH 1024
 
@@ -201,7 +207,8 @@ struct a2a_rank {
 	struct a2a_buffers bufs;
 	struct a2a_peer *peer;   /* nranks entries; the entry for this rank itself is unused */
 	struct peer_info *info;  /* nranks entries, one per rank, after the startup exchange */
-	struct a2a_gpu_queues gpu; /* what the kernels are handed */
+	struct a2a_gpu_queues gpu; /* the queue descriptions, in GPU memory */
+	struct a2a_gpu_job job;    /* what the kernels are handed */
 };
 
 /*
