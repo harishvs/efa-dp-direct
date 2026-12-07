@@ -501,13 +501,20 @@ int a2a_qp_map_to_gpu(const struct a2a_device *dev, struct a2a_qp *qp)
 	return 0;
 }
 
-void a2a_qp_destroy(struct a2a_qp *qp)
+void a2a_qp_unmap_from_gpu(struct a2a_qp *qp)
 {
-	/* The mappings go first: they stop being valid once the queue pair is gone. */
 	if (qp->sq_doorbell_gpu)
 		cuMemHostUnregister(qp->sq.doorbell);
 	if (qp->sq_buffer_gpu)
 		cuMemHostUnregister(qp->sq.buffer);
+	qp->sq_doorbell_gpu = NULL;
+	qp->sq_buffer_gpu = NULL;
+}
+
+void a2a_qp_destroy(struct a2a_qp *qp)
+{
+	/* The mappings go first: they stop being valid once the queue pair is gone. */
+	a2a_qp_unmap_from_gpu(qp);
 	if (qp->qp)
 		ibv_destroy_qp(qp->qp);
 	memset(qp, 0, sizeof(*qp));
@@ -588,15 +595,6 @@ struct efa_cuda_host_context *a2a_dp_open(int major, int minor, int subminor)
 			lib_major, lib_minor, lib_subminor, major, minor, subminor);
 	}
 	return dp;
-}
-
-static void peer_destroy(struct a2a_peer *peer)
-{
-	if (peer->ah)
-		ibv_destroy_ah(peer->ah);
-	a2a_qp_destroy(&peer->qp);
-	a2a_cq_destroy(&peer->recv_cq);
-	a2a_cq_destroy(&peer->send_cq);
 }
 
 /* The queues this rank uses with one peer: a queue pair on its own two completion queues. */
@@ -859,16 +857,40 @@ err:
 
 void a2a_rank_teardown(struct a2a_rank *r)
 {
+	uint32_t n = r->peer ? r->nranks : 0;
+
+	/* 1. Nothing on the GPU may reach a send ring or doorbell from here on. */
+	for (uint32_t i = 0; i < n; i++)
+		a2a_qp_unmap_from_gpu(&r->peer[i].qp);
+
+	/* 2. The queue descriptions the kernels used, and the library that wrote them. */
 	if (r->gpu_ready)
 		gpu_queues_free(&r->gpu);
-	for (uint32_t i = 0; r->peer && i < r->nranks; i++)
-		peer_destroy(&r->peer[i]);
+	if (r->dp)
+		efa_cuda_host_context_destroy(r->dp);
+
+	/* 3. Address handles. */
+	for (uint32_t i = 0; i < n; i++) {
+		if (r->peer[i].ah)
+			ibv_destroy_ah(r->peer[i].ah);
+	}
+
+	/* 4. Data buffers: each registration first, then the GPU memory under it. */
 	a2a_buffers_destroy(&r->bufs);
+
+	/* 5. Queue pairs, then their completion queues and the GPU memory of the rings. */
+	for (uint32_t i = 0; i < n; i++)
+		a2a_qp_destroy(&r->peer[i].qp);
+	for (uint32_t i = 0; i < n; i++) {
+		a2a_cq_destroy(&r->peer[i].recv_cq);
+		a2a_cq_destroy(&r->peer[i].send_cq);
+	}
+
+	/* 6. The GPU context, then the protection domain and the device. */
 	if (r->gpu_ready)
 		a2a_gpu_fini();
 	a2a_device_close(&r->dev);
-	if (r->dp)
-		efa_cuda_host_context_destroy(r->dp);
+
 	free(r->info);
 	free(r->peer);
 	memset(r, 0, sizeof(*r));

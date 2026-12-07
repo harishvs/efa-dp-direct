@@ -136,9 +136,11 @@ int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq
  * doorbell. Both are registers on the network device, not ordinary memory, so
  * this needs the NVIDIA driver setting named in the error message it prints.
  *
- * Returns 0 or a negative errno value. a2a_qp_destroy() undoes the mapping.
+ * Returns 0 or a negative errno value. The mapping must be undone before the
+ * queue pair is destroyed; a2a_qp_destroy() does so if the caller has not.
  */
 int a2a_qp_map_to_gpu(const struct a2a_device *dev, struct a2a_qp *qp);
+void a2a_qp_unmap_from_gpu(struct a2a_qp *qp);
 void a2a_qp_destroy(struct a2a_qp *qp);
 
 /* A block of GPU memory registered with the device as a memory region. */
@@ -227,6 +229,13 @@ struct a2a_rank {
  */
 int a2a_rank_setup(struct a2a_rank *r, uint32_t rank, uint32_t nranks, const char *device_name,
 		   int gpu_index, const char *root_host, uint16_t port);
+
+/*
+ * a2a_rank_teardown() undoes the setup in the reverse order, and that order
+ * matters in three places: the GPU's view of a send ring goes before its
+ * queue pair, a memory registration goes before the GPU memory it covers, and
+ * a completion queue goes before the GPU memory its ring is in.
+ */
 void a2a_rank_teardown(struct a2a_rank *r);
 
 #endif
