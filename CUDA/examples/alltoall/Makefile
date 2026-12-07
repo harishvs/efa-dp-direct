@@ -4,9 +4,9 @@
 # Two parts of the example need neither a CUDA toolkit nor an EFA device, so
 # they are unit-tested here: the layout helpers in common.h, which the host
 # setup and the device kernels share, and the startup exchange in bootstrap.cpp,
-# which is plain TCP. Those tests are all this Makefile builds today; the
-# kernels need nvcc and are added separately, so that `make test` keeps working
-# on a machine with no GPU.
+# which is plain TCP. `make test` builds and runs only those, so it works on a
+# machine with no GPU. The programs that need an EFA device, a GPU and nvcc are
+# built by `make` and only where those are present.
 
 CXX ?= g++
 CXXFLAGS ?= -O2 -Wall -Wextra -Wpedantic
@@ -25,8 +25,14 @@ HAVE_EFADV := $(shell echo '\#include <infiniband/efadv.h>' | $(CXX) -E -x c++ -
 CUDA_HOME ?= /usr/local/cuda
 HAVE_CUDA := $(shell test -f $(CUDA_HOME)/include/cuda.h && echo yes)
 
+# The example itself also has kernels, which need nvcc.
+NVCC := $(shell command -v nvcc 2>/dev/null || ls $(CUDA_HOME)/bin/nvcc 2>/dev/null)
+
 ifeq ($(HAVE_EFADV)$(HAVE_CUDA),yesyes)
-HOST_PROGS = $(BUILDDIR)/capcheck $(BUILDDIR)/alltoall
+HOST_PROGS = $(BUILDDIR)/capcheck
+ifneq ($(NVCC),)
+HOST_PROGS += $(BUILDDIR)/alltoall
+endif
 endif
 
 all: $(TESTS) $(HOST_PROGS)
@@ -47,8 +53,12 @@ $(DP_LIB):
 $(BUILDDIR)/capcheck: capcheck.cpp $(HOST_SETUP_DEPS) $(DP_LIB) | $(BUILDDIR)
 	$(CXX) $(HOST_FLAGS) capcheck.cpp $(HOST_SETUP) -o $@ $(HOST_LIBS)
 
-$(BUILDDIR)/alltoall: main.cpp $(HOST_SETUP_DEPS) $(DP_LIB) | $(BUILDDIR)
-	$(CXX) $(HOST_FLAGS) main.cpp $(HOST_SETUP) -o $@ $(HOST_LIBS)
+$(BUILDDIR)/kernels.o: kernels.cu kernels.h common.h $(DP_DIR)/device/efa_cuda_dp_impl.cuh | $(BUILDDIR)
+	$(NVCC) -O2 $(INCLUDES) -I$(DP_DIR)/device -c kernels.cu -o $@
+
+$(BUILDDIR)/alltoall: main.cpp kernels.h $(BUILDDIR)/kernels.o $(HOST_SETUP_DEPS) $(DP_LIB) | $(BUILDDIR)
+	$(CXX) $(HOST_FLAGS) main.cpp $(HOST_SETUP) $(BUILDDIR)/kernels.o -o $@ $(HOST_LIBS) \
+		-L$(CUDA_HOME)/lib64 -lcudart -Wl,-rpath,$(CUDA_HOME)/lib64
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)

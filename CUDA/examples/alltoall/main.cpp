@@ -17,6 +17,7 @@
 #include <unistd.h>
 
 #include "host_setup.h"
+#include "kernels.h"
 
 static void print_setup(const struct a2a_rank *r)
 {
@@ -55,6 +56,7 @@ int main(int argc, char **argv)
 	long port = 18515;
 	int gpu_index = 0;
 	int opt;
+	int failed;
 
 	while ((opt = getopt(argc, argv, "r:n:H:p:d:g:")) != -1) {
 		switch (opt) {
@@ -97,7 +99,12 @@ int main(int argc, char **argv)
 	}
 
 	print_setup(&r);
+
+	failed = a2a_gpu_check_queues(&r.gpu, r.rank, r.nranks) != 0;
+	printf("rank %ld: [%s] the GPU can use every queue description\n", rank,
+	       failed ? "FAIL" : " ok ");
+
 	a2a_rank_teardown(&r);
-	printf("rank %ld: PASS: setup and teardown completed\n", rank);
-	return 0;
+	printf("rank %ld: %s\n", rank, failed ? "FAIL" : "PASS");
+	return failed;
 }

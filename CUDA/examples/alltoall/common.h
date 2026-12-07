@@ -213,4 +213,19 @@ struct peer_info {
 static_assert(sizeof(struct peer_info) == 48 + 4 * A2A_MAX_RANKS,
 	      "peer_info must have no padding: it is sent as raw bytes");
 
+/*
+ * The queue descriptions a kernel works from, in GPU memory. Each is an array
+ * with one element per rank, indexed by peer rank; the element for this rank
+ * itself is zero. The element types are the DP Direct device types
+ * (struct efa_cuda_qp and struct efa_cuda_cq), whose sizes the host learns
+ * from the library instead of from a header.
+ */
+struct a2a_gpu_queues {
+	uint64_t qps;      /* device address of nranks queue pair structures */
+	uint64_t send_cqs; /* device address of nranks completion queue structures */
+	uint64_t recv_cqs; /* likewise */
+	uint32_t qp_bytes; /* size of one queue pair structure */
+	uint32_t cq_bytes; /* size of one completion queue structure */
+};
+
 #endif
