@@ -138,6 +138,7 @@ static const char *cu_name(CUresult res)
 int a2a_gpu_init(int gpu_index)
 {
 	CUresult res;
+	int dmabuf = 0;
 
 	res = cuInit(0);
 	if (res == CUDA_SUCCESS)
@@ -155,6 +156,14 @@ int a2a_gpu_init(int gpu_index)
 		fprintf(stderr, "cannot use GPU %d: %s\n", gpu_index, cu_name(res));
 		a2a_gpu_fini();
 		return -ENODEV;
+	}
+
+	/* Every queue and buffer the example places in GPU memory is handed over as a DMA-BUF. */
+	cuDeviceGetAttribute(&dmabuf, CU_DEVICE_ATTRIBUTE_DMA_BUF_SUPPORTED, gpu_device);
+	if (!dmabuf) {
+		fprintf(stderr, "GPU %d cannot export its memory as a DMA-BUF\n", gpu_index);
+		a2a_gpu_fini();
+		return -ENOTSUP;
 	}
 	return 0;
 }
@@ -496,4 +505,66 @@ void a2a_qp_destroy(struct a2a_qp *qp)
 	if (qp->qp)
 		ibv_destroy_qp(qp->qp);
 	memset(qp, 0, sizeof(*qp));
+}
+
+static void region_destroy(struct a2a_region *region)
+{
+	/* The registration goes first: it refers to the memory. */
+	if (region->mr)
+		ibv_dereg_mr(region->mr);
+	if (region->mem.addr)
+		a2a_gpu_buf_free(&region->mem);
+	memset(region, 0, sizeof(*region));
+	region->mem.dmabuf_fd = -1;
+}
+
+static int region_create(const struct a2a_device *dev, struct a2a_region *region, uint64_t bytes,
+			 int access)
+{
+	int ret;
+
+	memset(region, 0, sizeof(*region));
+	ret = a2a_gpu_buf_alloc(&region->mem, bytes);
+	if (ret != 0)
+		return ret;
+
+	/*
+	 * The region's address is set to the GPU address, so the same number
+	 * works in a kernel and in a work request, here and on a peer.
+	 */
+	region->mr = ibv_reg_dmabuf_mr(dev->pd, 0, region->mem.bytes, region->mem.addr,
+				       region->mem.dmabuf_fd, access);
+	if (!region->mr) {
+		ret = -errno;
+		fprintf(stderr, "%s: cannot register %llu bytes of GPU memory: %s\n", dev->name,
+			(unsigned long long)region->mem.bytes, strerror(-ret));
+		region_destroy(region);
+		return ret;
+	}
+	return 0;
+}
+
+int a2a_buffers_create(const struct a2a_device *dev, struct a2a_buffers *bufs, uint32_t nranks)
+{
+	int remote = IBV_ACCESS_LOCAL_WRITE | IBV_ACCESS_REMOTE_WRITE;
+	int ret;
+
+	memset(bufs, 0, sizeof(*bufs));
+
+	ret = region_create(dev, &bufs->recv_slots, a2a_recv_slots_bytes(nranks), remote);
+	if (ret == 0)
+		ret = region_create(dev, &bufs->recv_meta, a2a_recv_meta_bytes(nranks), remote);
+	if (ret == 0)
+		ret = region_create(dev, &bufs->send_buf, a2a_send_buf_bytes(nranks),
+				    IBV_ACCESS_LOCAL_WRITE);
+	if (ret != 0)
+		a2a_buffers_destroy(bufs);
+	return ret;
+}
+
+void a2a_buffers_destroy(struct a2a_buffers *bufs)
+{
+	region_destroy(&bufs->send_buf);
+	region_destroy(&bufs->recv_meta);
+	region_destroy(&bufs->recv_slots);
 }

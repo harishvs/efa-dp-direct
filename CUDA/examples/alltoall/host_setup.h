@@ -132,4 +132,28 @@ int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq
 int a2a_qp_map_to_gpu(const struct a2a_device *dev, struct a2a_qp *qp);
 void a2a_qp_destroy(struct a2a_qp *qp);
 
+/* A block of GPU memory registered with the device as a memory region. */
+struct a2a_region {
+	struct a2a_gpu_buf mem;
+	struct ibv_mr *mr; /* mr->lkey for local use, mr->rkey for a peer writing here */
+};
+
+/*
+ * The three data buffers of one rank, laid out by the helpers in common.h:
+ * where peers write tokens, where peers write token counts, and where this
+ * rank stages what it sends.
+ */
+struct a2a_buffers {
+	struct a2a_region recv_slots; /* peers may write here */
+	struct a2a_region recv_meta;  /* peers may write here */
+	struct a2a_region send_buf;   /* local only */
+};
+
+/*
+ * Allocate the buffers in GPU memory for `nranks` ranks and register each with
+ * the device through its DMA-BUF descriptor. Returns 0 or a negative errno.
+ */
+int a2a_buffers_create(const struct a2a_device *dev, struct a2a_buffers *bufs, uint32_t nranks);
+void a2a_buffers_destroy(struct a2a_buffers *bufs);
+
 #endif

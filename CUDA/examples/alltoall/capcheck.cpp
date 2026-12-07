@@ -91,6 +91,32 @@ static int try_cq(const struct a2a_device *dev, bool in_gpu_memory)
 	return 0;
 }
 
+#define CHECK_RANKS 8
+
+static void print_region(const char *what, const struct a2a_region *region)
+{
+	printf("         %s: %llu B at %#llx, lkey %#x, rkey %#x\n", what,
+	       (unsigned long long)region->mem.bytes, (unsigned long long)region->mem.addr,
+	       region->mr->lkey, region->mr->rkey);
+}
+
+/* Allocate the data buffers for a small job in GPU memory and register them. */
+static int check_buffers(const struct a2a_device *dev)
+{
+	struct a2a_buffers bufs;
+	int failed = a2a_buffers_create(dev, &bufs, CHECK_RANKS) != 0;
+
+	if (!failed) {
+		print_region("receive slots", &bufs.recv_slots);
+		print_region("receive counts", &bufs.recv_meta);
+		print_region("send buffer", &bufs.send_buf);
+		a2a_buffers_destroy(&bufs);
+	}
+	printf("  [%s] GPU memory registered with the device for %d ranks\n",
+	       failed ? "FAIL" : " ok ", CHECK_RANKS);
+	return failed;
+}
+
 /*
  * The GPU polls completions itself, so the completion ring should be in GPU
  * memory. A device that cannot place it there still works with the ring in
@@ -126,6 +152,7 @@ static int check_queues(const struct a2a_device *dev)
 	}
 
 	host_failed = check_qp(dev, !gpu_failed);
+	host_failed += check_buffers(dev);
 	a2a_gpu_fini();
 	return host_failed;
 }
