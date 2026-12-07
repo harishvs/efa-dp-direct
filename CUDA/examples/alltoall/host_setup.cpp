@@ -421,8 +421,78 @@ int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq
 	return 0;
 }
 
+/*
+ * Make a range of the network device's registers reachable from a kernel and
+ * return the address a kernel uses for it.
+ */
+static int map_device_registers(void *host, size_t bytes, void **gpu)
+{
+	CUdeviceptr addr = 0;
+	CUresult res;
+
+	res = cuMemHostRegister(host, bytes,
+				CU_MEMHOSTREGISTER_IOMEMORY | CU_MEMHOSTREGISTER_DEVICEMAP);
+	if (res != CUDA_SUCCESS) {
+		fprintf(stderr,
+			"cannot map the network device's registers into the GPU: %s\n"
+			"This needs the NVIDIA driver loaded with\n"
+			"  NVreg_RegistryDwords=\"PeerMappingOverride=1\"\n"
+			"Check with: grep RegistryDwords /proc/driver/nvidia/params\n",
+			cu_name(res));
+		return -EIO;
+	}
+
+	res = cuMemHostGetDevicePointer(&addr, host, 0);
+	if (res != CUDA_SUCCESS) {
+		fprintf(stderr, "cannot get the GPU address of a mapped register: %s\n",
+			cu_name(res));
+		cuMemHostUnregister(host);
+		return -EIO;
+	}
+	*gpu = (void *)(uintptr_t)addr;
+	return 0;
+}
+
+int a2a_qp_map_to_gpu(const struct a2a_device *dev, struct a2a_qp *qp)
+{
+	void *gpu;
+	int ret;
+
+	ret = efadv_query_qp_wqs(qp->qp, &qp->sq, &qp->rq, sizeof(qp->sq));
+	if (ret != 0) {
+		fprintf(stderr, "%s: cannot query the queue pair's rings: %s\n", dev->name,
+			strerror(ret));
+		return -ret;
+	}
+
+	ret = map_device_registers(qp->sq.buffer, (size_t)qp->sq.num_entries * qp->sq.entry_size,
+				   &gpu);
+	if (ret != 0)
+		return ret;
+	qp->sq_buffer_gpu = (uint8_t *)gpu;
+
+	/*
+	 * Only the doorbell's own four bytes are mapped, not its page. Doorbells
+	 * of different queue pairs can share a page, and a page cannot be
+	 * registered twice.
+	 */
+	ret = map_device_registers(qp->sq.doorbell, sizeof(*qp->sq.doorbell), &gpu);
+	if (ret != 0) {
+		cuMemHostUnregister(qp->sq.buffer);
+		qp->sq_buffer_gpu = NULL;
+		return ret;
+	}
+	qp->sq_doorbell_gpu = (uint32_t *)gpu;
+	return 0;
+}
+
 void a2a_qp_destroy(struct a2a_qp *qp)
 {
+	/* The mappings go first: they stop being valid once the queue pair is gone. */
+	if (qp->sq_doorbell_gpu)
+		cuMemHostUnregister(qp->sq.doorbell);
+	if (qp->sq_buffer_gpu)
+		cuMemHostUnregister(qp->sq.buffer);
 	if (qp->qp)
 		ibv_destroy_qp(qp->qp);
 	memset(qp, 0, sizeof(*qp));

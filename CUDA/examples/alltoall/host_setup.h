@@ -99,6 +99,12 @@ struct a2a_qp {
 	struct ibv_qp *qp;
 	uint32_t qp_num;
 	uint32_t qkey; /* chosen here at random; a peer needs it to send to this QP */
+
+	/* Filled by a2a_qp_map_to_gpu(). */
+	struct efadv_wq_attr sq; /* host view of the send ring and its doorbell */
+	struct efadv_wq_attr rq; /* host view of the receive ring; never used by the GPU */
+	uint8_t *sq_buffer_gpu;    /* device address of the send ring */
+	uint32_t *sq_doorbell_gpu; /* device address of the send doorbell */
 };
 
 /*
@@ -114,6 +120,16 @@ struct a2a_qp {
  */
 int a2a_qp_create(const struct a2a_device *dev, struct a2a_qp *qp, struct a2a_cq *send_cq,
 		  struct a2a_cq *recv_cq, uint32_t sq_depth);
+
+/*
+ * Ask the device where the queue pair's rings and doorbells are, then make the
+ * two the GPU writes to reachable from a kernel: the send ring and the send
+ * doorbell. Both are registers on the network device, not ordinary memory, so
+ * this needs the NVIDIA driver setting named in the error message it prints.
+ *
+ * Returns 0 or a negative errno value. a2a_qp_destroy() undoes the mapping.
+ */
+int a2a_qp_map_to_gpu(const struct a2a_device *dev, struct a2a_qp *qp);
 void a2a_qp_destroy(struct a2a_qp *qp);
 
 #endif

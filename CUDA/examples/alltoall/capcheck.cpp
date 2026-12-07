@@ -17,6 +17,26 @@
 #define CQ_DEPTH 1024
 #define SQ_DEPTH 1024
 
+/* Find the queue pair's rings and make the send side reachable from the GPU. */
+static int check_mapping(const struct a2a_device *dev, struct a2a_qp *qp)
+{
+	int failed = a2a_qp_map_to_gpu(dev, qp) != 0;
+
+	if (!failed) {
+		printf("         send ring: %u entries of %u B, at most %u per doorbell, "
+		       "host %p, GPU %p\n",
+		       qp->sq.num_entries, qp->sq.entry_size, qp->sq.max_batch,
+		       (void *)qp->sq.buffer, (void *)qp->sq_buffer_gpu);
+		printf("         send doorbell: host %p, GPU %p\n", (void *)qp->sq.doorbell,
+		       (void *)qp->sq_doorbell_gpu);
+		printf("         receive ring: %u entries of %u B (unused)\n", qp->rq.num_entries,
+		       qp->rq.entry_size);
+	}
+	printf("  [%s] send ring and send doorbell reachable from the GPU\n",
+	       failed ? "FAIL" : " ok ");
+	return failed;
+}
+
 /*
  * Create a queue pair the way the example does, on its own pair of completion
  * queues, and confirm it reached the ready-to-send state.
@@ -34,7 +54,7 @@ static int check_qp(const struct a2a_device *dev, bool cq_in_gpu_memory)
 	if (a2a_cq_create(dev, &recv_cq, CQ_DEPTH, cq_in_gpu_memory) != 0)
 		goto out_send_cq;
 	if (a2a_qp_create(dev, &qp, &send_cq, &recv_cq, SQ_DEPTH) != 0)
-		goto out_recv_cq;
+		goto out_no_qp;
 
 	if (ibv_query_qp(qp.qp, &attr, IBV_QP_STATE | IBV_QP_QKEY, &init_attr) == 0) {
 		printf("         queue pair %u, qkey 0x%08x, state %s\n", qp.qp_num, qp.qkey,
@@ -42,14 +62,20 @@ static int check_qp(const struct a2a_device *dev, bool cq_in_gpu_memory)
 		failed = attr.qp_state != IBV_QPS_RTS || attr.qkey != qp.qkey;
 	}
 
+	printf("  [%s] queue pair that needs no posted receives and allows inline writes\n",
+	       failed ? "FAIL" : " ok ");
+	if (failed == 0)
+		failed = check_mapping(dev, &qp);
+
 	a2a_qp_destroy(&qp);
+	goto out_recv_cq;
+out_no_qp:
+	printf("  [FAIL] queue pair that needs no posted receives and allows inline writes\n");
 out_recv_cq:
 	a2a_cq_destroy(&recv_cq);
 out_send_cq:
 	a2a_cq_destroy(&send_cq);
 out:
-	printf("  [%s] queue pair that needs no posted receives and allows inline writes\n",
-	       failed ? "FAIL" : " ok ");
 	return failed;
 }
 
