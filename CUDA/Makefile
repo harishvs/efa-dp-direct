@@ -25,7 +25,14 @@ $(BUILDDIR)/efa_cuda_dp_test: tests/efa_cuda_dp_test.cpp $(BUILDDIR)/efa_cuda_dp
 test: $(BUILDDIR)/efa_cuda_dp_test
 	$(BUILDDIR)/efa_cuda_dp_test
 
+# Not part of `all`. The examples need more than the library does (the EFA
+# headers of rdma-core, a CUDA toolkit with nvcc) and EFA hardware to run.
+# Each example's Makefile builds what the machine it is on can build.
+examples: $(BUILDDIR)/libefacudadp.so
+	$(MAKE) -C examples/alltoall
+
 clean:
 	rm -rf $(BUILDDIR)
+	$(MAKE) -C examples/alltoall clean
 
-.PHONY: all test clean
+.PHONY: all test examples clean
