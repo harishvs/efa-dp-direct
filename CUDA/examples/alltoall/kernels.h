@@ -82,4 +82,38 @@ struct a2a_ping_result {
  */
 int a2a_gpu_ping(const struct a2a_gpu_job *job, struct a2a_ping_result *results);
 
+/* More writes to each peer than its send queue or completion queues hold. */
+#define A2A_BURST_WRITES 4096
+
+/* How a burst to and from one peer went, as the kernel saw it. */
+struct a2a_burst_result {
+	uint64_t iterations;      /* times round the post-and-poll loop */
+	uint64_t held_back;       /* of those, how often the limit stopped a post */
+	uint64_t recv_step_sum;   /* sum of the step numbers of the writes that arrived */
+	uint32_t limit;           /* most writes allowed to be posted and not yet completed */
+	uint32_t max_outstanding; /* most that ever were */
+	uint32_t sent;
+	uint32_t send_completed;
+	uint32_t send_errors;
+	uint32_t received;
+	uint32_t recv_errors;
+};
+
+/*
+ * Send A2A_BURST_WRITES one-token writes to every peer, one per doorbell, and
+ * receive as many from it. This is more than the send queue has entries, so
+ * it only works if the kernel keeps count: the library does not track how
+ * many work requests are posted and not yet completed, and posting into a
+ * full queue overwrites entries the device has not sent yet. Every write also
+ * produces a send completion that has to be retired, or the completion queue
+ * fills up the same way.
+ *
+ * Write number i carries i as the step in its immediate data, so the sum of
+ * the steps received tells the host that each write arrived once.
+ *
+ * Returns 0 when the kernel ran, whatever it found, and a negative errno
+ * value when it could not be run.
+ */
+int a2a_gpu_burst(const struct a2a_gpu_job *job, struct a2a_burst_result *results);
+
 #endif

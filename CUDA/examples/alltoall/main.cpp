@@ -181,6 +181,57 @@ static int ping(const struct a2a_rank *r)
 	return failed;
 }
 
+/*
+ * More writes each way with every peer than any of the queues holds. Returns
+ * the number of failed checks.
+ */
+static int burst(const struct a2a_rank *r)
+{
+	const uint64_t want_sum = (uint64_t)A2A_BURST_WRITES * (A2A_BURST_WRITES - 1) / 2;
+	struct a2a_burst_result *res;
+	int failed = 0;
+
+	res = (struct a2a_burst_result *)calloc(r->nranks, sizeof(*res));
+	if (!res)
+		return 1;
+	if (a2a_gpu_burst(&r->job, res) != 0) {
+		free(res);
+		return 1;
+	}
+
+	for (uint32_t i = 0; i < r->nranks; i++) {
+		bool sent, counted, received;
+
+		if (i == r->rank)
+			continue;
+
+		sent = res[i].sent == A2A_BURST_WRITES && res[i].send_completed == res[i].sent &&
+		       res[i].send_errors == 0;
+		counted = res[i].limit > 0 && res[i].max_outstanding <= res[i].limit;
+		received = res[i].received == A2A_BURST_WRITES && res[i].recv_errors == 0 &&
+			   res[i].recv_step_sum == want_sum;
+
+		printf("rank %u -> rank %u: [%s] %u of %u writes posted, %u completed, %u in "
+		       "error\n",
+		       r->rank, i, sent ? " ok " : "FAIL", res[i].sent, A2A_BURST_WRITES,
+		       res[i].send_completed, res[i].send_errors);
+		printf("rank %u -> rank %u: [%s] at most %u writes were outstanding, limit %u; "
+		       "the limit held a post back %llu times in %llu rounds\n",
+		       r->rank, i, counted ? " ok " : "FAIL", res[i].max_outstanding, res[i].limit,
+		       (unsigned long long)res[i].held_back,
+		       (unsigned long long)res[i].iterations);
+		printf("rank %u <- rank %u: [%s] %u of %u writes arrived, %u in error, steps sum "
+		       "to %llu (want %llu)\n",
+		       r->rank, i, received ? " ok " : "FAIL", res[i].received, A2A_BURST_WRITES,
+		       res[i].recv_errors, (unsigned long long)res[i].recv_step_sum,
+		       (unsigned long long)want_sum);
+		failed += !sent + !counted + !received;
+	}
+
+	free(res);
+	return failed;
+}
+
 int main(int argc, char **argv)
 {
 	const char *root_host = "127.0.0.1";
@@ -241,6 +292,8 @@ int main(int argc, char **argv)
 	failed = check_on_gpu(&r);
 	if (failed == 0)
 		failed = ping(&r);
+	if (failed == 0)
+		failed = burst(&r);
 
 	a2a_rank_teardown(&r);
 	printf("rank %ld: %s\n", rank, failed ? "FAIL" : "PASS");

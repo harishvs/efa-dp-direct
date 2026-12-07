@@ -148,6 +148,91 @@ __global__ void ping_kernel(struct a2a_gpu_job job, struct a2a_ping_result *resu
 	res->polls = polls;
 }
 
+/*
+ * One block per peer, one thread per block, as in the ping.
+ *
+ * `outstanding` is the count the library leaves to its caller: writes posted
+ * whose send completion has not been retired. It may never exceed the number
+ * of entries in the send queue, nor in the send completion queue, because
+ * neither queue checks before it wraps.
+ */
+__global__ void burst_kernel(struct a2a_gpu_job job, struct a2a_burst_result *results)
+{
+	uint32_t peer = blockIdx.x;
+	efa_cuda_qp *qp = &((efa_cuda_qp *)job.queues.qps)[peer];
+	efa_cuda_cq *send_cq = &((efa_cuda_cq *)job.queues.send_cqs)[peer];
+	efa_cuda_cq *recv_cq = &((efa_cuda_cq *)job.queues.recv_cqs)[peer];
+	const struct a2a_route *route = &((const struct a2a_route *)job.routes)[peer];
+	struct a2a_burst_result res = {};
+	uint8_t *token = (uint8_t *)job.send_buf + a2a_send_slot_offset(peer);
+	uint64_t wr[sizeof(struct efa_io_tx_wqe_128) / sizeof(uint64_t)];
+	uint32_t outstanding = 0;
+	void *wc;
+
+	if (peer == job.rank)
+		return;
+
+	res.limit = min(qp->sq.wq.max_wqes, send_cq->num_entries);
+
+	for (uint32_t i = 0; i < A2A_TOKEN_BYTES; i++)
+		token[i] = ping_byte(job.rank, peer, i);
+
+	while ((res.sent < A2A_BURST_WRITES || outstanding > 0 ||
+		res.received < A2A_BURST_WRITES) &&
+	       res.iterations < job.poll_limit) {
+		res.iterations++;
+
+		/*
+		 * Post one write if there is room for it. Nothing bounds how many
+		 * writes can arrive at a peer that is not polling yet, so hold
+		 * everything after the first until the peer has been heard from.
+		 */
+		if (res.sent < A2A_BURST_WRITES && (res.sent == 0 || res.received > 0)) {
+			if (outstanding < res.limit) {
+				EfaCudaWrBuilder builder(&qp->sq.wr_ctx, (uint8_t *)wr);
+
+				builder.init_rdma_write_imm(
+					res.sent, route->recv_slots_rkey,
+					route->recv_slots_addr +
+						a2a_recv_slot_offset(A2A_DIR_DISPATCH, job.rank,
+								     job.nranks),
+					pack_imm(res.sent, job.rank, A2A_KIND_DISPATCH_DATA));
+				builder.set_sge(job.send_buf_lkey, (uint64_t)token, A2A_TOKEN_BYTES);
+				builder.set_remote(route->ah_num, route->qp_num, route->qkey);
+
+				efa_cuda_start_sq_batch(qp, 1);
+				efa_cuda_sq_batch_place_wr(qp, 0, wr);
+				efa_cuda_flush_sq_wrs(qp);
+
+				res.sent++;
+				outstanding++;
+				if (outstanding > res.max_outstanding)
+					res.max_outstanding = outstanding;
+			} else {
+				res.held_back++;
+			}
+		}
+
+		/* Retire every send completion that is there. Each one frees a place. */
+		while ((wc = efa_cuda_cq_poll(send_cq, 0)) != NULL) {
+			res.send_errors += efa_cuda_wc_read_vendor_err(wc) != 0;
+			res.send_completed++;
+			outstanding--;
+			efa_cuda_cq_pop(send_cq, 1);
+		}
+
+		/* Likewise every arrival, so the peer's writes cannot fill this queue. */
+		while ((wc = efa_cuda_cq_poll(recv_cq, 0)) != NULL) {
+			res.recv_errors += efa_cuda_wc_read_vendor_err(wc) != 0;
+			res.recv_step_sum += imm_step(efa_cuda_wc_read_imm_data(wc));
+			res.received++;
+			efa_cuda_cq_pop(recv_cq, 1);
+		}
+	}
+
+	results[peer] = res;
+}
+
 static int cuda_failed(cudaError_t err, const char *what)
 {
 	if (err == cudaSuccess)
@@ -234,6 +319,31 @@ int a2a_gpu_ping(const struct a2a_gpu_job *job, struct a2a_ping_result *results)
 	ping_kernel<<<job->nranks, 1>>>(*job, results_gpu);
 	if (cuda_failed(cudaGetLastError(), "launching the ping") ||
 	    cuda_failed(cudaDeviceSynchronize(), "the ping") ||
+	    cuda_failed(cudaMemcpy(results, results_gpu, bytes, cudaMemcpyDeviceToHost),
+			"reading the results"))
+		ret = -EIO;
+
+out:
+	if (results_gpu)
+		cudaFree(results_gpu);
+	return ret;
+}
+
+int a2a_gpu_burst(const struct a2a_gpu_job *job, struct a2a_burst_result *results)
+{
+	struct a2a_burst_result *results_gpu = NULL;
+	size_t bytes = job->nranks * sizeof(*results);
+	int ret = 0;
+
+	if (cuda_failed(cudaMalloc(&results_gpu, bytes), "allocating the results") ||
+	    cuda_failed(cudaMemset(results_gpu, 0, bytes), "clearing the results")) {
+		ret = -EIO;
+		goto out;
+	}
+
+	burst_kernel<<<job->nranks, 1>>>(*job, results_gpu);
+	if (cuda_failed(cudaGetLastError(), "launching the burst") ||
+	    cuda_failed(cudaDeviceSynchronize(), "the burst") ||
 	    cuda_failed(cudaMemcpy(results, results_gpu, bytes, cudaMemcpyDeviceToHost),
 			"reading the results"))
 		ret = -EIO;
