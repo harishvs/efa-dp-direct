@@ -128,12 +128,15 @@ One round of the loop in `run_phase` (`kernels.cu`) is:
 With three or more ranks a rank drives two or more queue pairs on one device at once, one per
 block.
 
-## Completion is queue polling, not counters
+## Completion is found by polling queues
 
-DP Direct has no counter that a kernel can wait on. A kernel learns that something finished by
-finding an entry in a completion queue with `efa_cuda_cq_poll`. Completion counters are a libfabric
-facility, and requirements stated for them (for example a minimum EFA kernel driver version) are
-requirements of that path, not of this one.
+A kernel in this example learns that something finished by finding an entry in a completion queue
+with `efa_cuda_cq_poll`. That is the completion interface DP Direct provides.
+
+It is not the only one EFA has. A device can also keep hardware completion counters and write
+them straight into GPU memory (`efadv_create_comp_cntr` in rdma-core), and NCCL's EFA device code
+tracks completion that way. This example does not use counters, so it does not need a device,
+driver or rdma-core that supports them.
 
 Three properties of the completion queue shape the code:
 
@@ -295,6 +298,8 @@ This is the readable path, not the fast one.
   a high rate does not have to use them. NCCL's EFA device code
   (`src/include/nccl_device/gin/efa_gda/gin_efa_gda.h` in `NVIDIA/nccl`) reserves, writes and
   publishes ring entries itself. Read it next if throughput is what you need.
+- **Completion counters.** See above: the example polls completion queues and does not show the
+  counter-based style.
 - **Processing hints.** `EfaCudaWrBuilder::set_processing_hints` exists and the example does not
   call it.
 - **One thread polls one position.** A block looks at 32 positions per round whatever the load.
