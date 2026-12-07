@@ -12,6 +12,7 @@
 #include <infiniband/verbs.h>
 
 #include "common.h"
+#include "efa_cuda_dp.h"
 
 /*
  * Host-side setup. Everything here runs on the CPU, once, before any data
@@ -164,6 +165,17 @@ struct a2a_buffers {
 int a2a_buffers_create(const struct a2a_device *dev, struct a2a_buffers *bufs, uint32_t nranks);
 void a2a_buffers_destroy(struct a2a_buffers *bufs);
 
+/*
+ * Open the DP Direct host library for a given version of the device code.
+ *
+ * The library fills in structures that a kernel later reads, and their layout
+ * depends on the version the kernel was compiled against. So the version
+ * passed here must be the one from the device headers the kernels include,
+ * which is what EFA_CUDA_DP_VERSION_* in efa_cuda_dp_version.h gives. Returns
+ * NULL, after printing why, when the library cannot serve that version.
+ */
+struct efa_cuda_host_context *a2a_dp_open(int major, int minor, int subminor);
+
 #define A2A_SQ_DEPTH 1024
 #define A2A_CQ_DEPTH 1024
 
@@ -182,6 +194,7 @@ struct a2a_rank {
 	uint32_t nranks;
 	uint32_t qkey;           /* shared by all of this rank's queue pairs */
 	bool gpu_ready;
+	struct efa_cuda_host_context *dp; /* the DP Direct host library, at the device code's version */
 	struct a2a_device dev;
 	struct a2a_buffers bufs;
 	struct a2a_peer *peer;   /* nranks entries; the entry for this rank itself is unused */

@@ -92,6 +92,37 @@ static int try_cq(const struct a2a_device *dev, bool in_gpu_memory)
 	return 0;
 }
 
+/*
+ * The host library must accept the version the device code is built against,
+ * and must refuse one from a newer major release instead of guessing a layout.
+ */
+static int check_dp_version(void)
+{
+	struct efa_cuda_host_context *dp;
+	int failed;
+
+	dp = a2a_dp_open(EFA_CUDA_DP_VERSION_MAJOR, EFA_CUDA_DP_VERSION_MINOR,
+			 EFA_CUDA_DP_VERSION_SUBMINOR);
+	failed = dp == NULL;
+	if (dp)
+		efa_cuda_host_context_destroy(dp);
+	printf("  [%s] DP Direct host library serves device code version %d.%d.%d\n",
+	       failed ? "FAIL" : " ok ", EFA_CUDA_DP_VERSION_MAJOR, EFA_CUDA_DP_VERSION_MINOR,
+	       EFA_CUDA_DP_VERSION_SUBMINOR);
+	if (failed)
+		return 1;
+
+	printf("         asking for version %d.0.0, which it must refuse:\n",
+	       EFA_CUDA_DP_VERSION_MAJOR + 1);
+	dp = a2a_dp_open(EFA_CUDA_DP_VERSION_MAJOR + 1, 0, 0);
+	failed = dp != NULL;
+	if (dp)
+		efa_cuda_host_context_destroy(dp);
+	printf("  [%s] DP Direct host library refuses a newer major version\n",
+	       failed ? "FAIL" : " ok ");
+	return failed;
+}
+
 #define CHECK_RANKS 8
 
 static void print_region(const char *what, const struct a2a_region *region)
@@ -169,6 +200,7 @@ int main(int argc, char **argv)
 	}
 
 	failed = a2a_device_check_caps(&dev, stdout);
+	failed += check_dp_version();
 	if (failed == 0)
 		failed += check_queues(&dev);
 	a2a_device_close(&dev);

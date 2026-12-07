@@ -575,6 +575,21 @@ void a2a_buffers_destroy(struct a2a_buffers *bufs)
 	region_destroy(&bufs->recv_slots);
 }
 
+struct efa_cuda_host_context *a2a_dp_open(int major, int minor, int subminor)
+{
+	struct efa_cuda_host_context *dp = efa_cuda_host_context_create(major, minor, subminor);
+	int lib_major = 0, lib_minor = 0, lib_subminor = 0;
+
+	if (!dp) {
+		efa_cuda_get_version(&lib_major, &lib_minor, &lib_subminor);
+		fprintf(stderr,
+			"the DP Direct host library (version %d.%d.%d) cannot serve device code "
+			"built against version %d.%d.%d; rebuild both from the same tree\n",
+			lib_major, lib_minor, lib_subminor, major, minor, subminor);
+	}
+	return dp;
+}
+
 static void peer_destroy(struct a2a_peer *peer)
 {
 	if (peer->ah)
@@ -676,6 +691,13 @@ int a2a_rank_setup(struct a2a_rank *r, uint32_t rank, uint32_t nranks, const cha
 		goto err;
 	}
 
+	r->dp = a2a_dp_open(EFA_CUDA_DP_VERSION_MAJOR, EFA_CUDA_DP_VERSION_MINOR,
+			    EFA_CUDA_DP_VERSION_SUBMINOR);
+	if (!r->dp) {
+		ret = -ENOTSUP;
+		goto err;
+	}
+
 	ret = a2a_device_open(&r->dev, device_name);
 	if (ret != 0)
 		goto err;
@@ -724,6 +746,8 @@ void a2a_rank_teardown(struct a2a_rank *r)
 	if (r->gpu_ready)
 		a2a_gpu_fini();
 	a2a_device_close(&r->dev);
+	if (r->dp)
+		efa_cuda_host_context_destroy(r->dp);
 	free(r->info);
 	free(r->peer);
 	memset(r, 0, sizeof(*r));

@@ -33,13 +33,21 @@ all: $(TESTS) $(HOST_PROGS)
 
 HOST_SETUP = host_setup.cpp bootstrap.cpp
 HOST_SETUP_DEPS = $(HOST_SETUP) host_setup.h bootstrap.h common.h
-HOST_FLAGS = $(CXXFLAGS) $(INCLUDES) -I$(CUDA_HOME)/include
-HOST_LIBS = -libverbs -lefa -lcuda
+HOST_FLAGS = $(CXXFLAGS) $(INCLUDES) -I$(DP_DIR)/host -I$(CUDA_HOME)/include
+HOST_LIBS = -L$(DP_DIR)/build -lefacudadp -Wl,-rpath,'$$ORIGIN/../$(DP_DIR)/build' \
+	    -libverbs -lefa -lcuda
 
-$(BUILDDIR)/capcheck: capcheck.cpp $(HOST_SETUP_DEPS) | $(BUILDDIR)
+# The DP Direct host library, built by its own Makefile two directories up.
+DP_DIR = ../..
+DP_LIB = $(DP_DIR)/build/libefacudadp.so
+
+$(DP_LIB):
+	$(MAKE) -C $(DP_DIR) all
+
+$(BUILDDIR)/capcheck: capcheck.cpp $(HOST_SETUP_DEPS) $(DP_LIB) | $(BUILDDIR)
 	$(CXX) $(HOST_FLAGS) capcheck.cpp $(HOST_SETUP) -o $@ $(HOST_LIBS)
 
-$(BUILDDIR)/alltoall: main.cpp $(HOST_SETUP_DEPS) | $(BUILDDIR)
+$(BUILDDIR)/alltoall: main.cpp $(HOST_SETUP_DEPS) $(DP_LIB) | $(BUILDDIR)
 	$(CXX) $(HOST_FLAGS) main.cpp $(HOST_SETUP) -o $@ $(HOST_LIBS)
 
 $(BUILDDIR):
