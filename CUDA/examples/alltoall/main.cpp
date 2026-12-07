@@ -190,6 +190,13 @@ static int check_phase(const struct a2a_rank *r, uint32_t i, const char *name,
 {
 	bool sent, received, intact;
 
+	if (p->writes_wanted == 0) {
+		printf("rank %u <> rank %u, %s: [FAIL] not started, because the direction before "
+		       "it failed\n",
+		       r->rank, i, name);
+		return 1;
+	}
+
 	sent = p->writes_wanted == 1 + a2a_data_writes(out) &&
 	       p->writes_posted == p->writes_wanted && p->send_completed == p->writes_posted &&
 	       !p->send_error && !p->place_error;
