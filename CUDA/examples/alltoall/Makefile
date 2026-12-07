@@ -16,7 +16,18 @@ BUILDDIR = build
 
 TESTS = $(BUILDDIR)/common_test $(BUILDDIR)/bootstrap_test
 
-all: $(TESTS)
+# The host setup needs the EFA extension header from rdma-core. Build it only
+# where that header exists, so the tests above still build everywhere else.
+HAVE_EFADV := $(shell echo '\#include <infiniband/efadv.h>' | $(CXX) -E -x c++ - >/dev/null 2>&1 && echo yes)
+
+ifeq ($(HAVE_EFADV),yes)
+HOST_PROGS = $(BUILDDIR)/capcheck
+endif
+
+all: $(TESTS) $(HOST_PROGS)
+
+$(BUILDDIR)/capcheck: capcheck.cpp host_setup.cpp host_setup.h | $(BUILDDIR)
+	$(CXX) $(CXXFLAGS) $(INCLUDES) capcheck.cpp host_setup.cpp -o $@ -libverbs -lefa
 
 $(BUILDDIR):
 	mkdir -p $(BUILDDIR)
